@@ -1,0 +1,44 @@
+# rails-formal
+
+Formal models of concurrent designs in [Ruby on Rails](https://github.com/rails/rails), checked with the [TLA+](https://lamport.azurewebsites.net/tla/tla.html) model checker TLC.
+
+This is an experiment. A model describes a design, not the Ruby code: a passing model says nothing about Rails unless the model matches the code, so every model here lists the Ruby methods its actions stand for, and findings are confirmed with a Ruby test before they count.
+
+## Running
+
+`tlc` must be on `PATH`. With Nix:
+
+```sh
+nix shell nixpkgs#tlaplus -c bin/check
+```
+
+`bin/check` runs every configuration and compares the outcome (pass, or an invariant violation) with the expected one.
+
+## Models
+
+### `active_record/pinned_lease`
+
+The lease and pin protocol of `ActiveRecord::ConnectionAdapters::ConnectionPool` as transactional system tests use it: a test thread pins one connection, and server threads borrow it for the length of a request.
+
+| Model action | Ruby |
+|---|---|
+| `Pin`, `Unpin` | `ConnectionPool#pin_connection!`, `#unpin_connection!` (with `AbstractAdapter#steal!` and `#checkin`) |
+| `BeginTx`, `EndTx` | a joinable transaction opened by the test on the pinned connection |
+| `Start`, `Complete` | `ConnectionPool::ExecutorHooks.run` and `.complete` around a unit of work |
+| `Lease` | `ConnectionPool#lease_connection` and `#checkout` |
+| `owner` | `AbstractAdapter#owner`, set by `#lease`, cleared by `#expire` |
+| `err` | `Cannot expire connection, it is not currently leased` |
+
+Invariant `LeaseOwned`: a thread never holds a lease on a connection that is neither its own nor the pinned one.
+
+| Configuration | Meaning | Result |
+|---|---|---|
+| `before_60182` | the code before [rails/rails#60182](https://github.com/rails/rails/pull/60182) | violated in 8 states, the scenario that pull request describes |
+| `after_60182` | with that fix, and no unit of work in flight at unpin | holds |
+| `unpin_in_flight` | with that fix, unpin allowed while a unit of work is in flight | violated in 5 states |
+
+`unpin_in_flight_test.rb` reproduces the last trace on the real pool (rails/rails `442cd549ef8`): the borrowing thread keeps its lease after the unpin, another thread checks the same connection out, and the unit of work ends with `Cannot expire connection, it is not currently leased`.
+
+Whether applications reach it is open. In system tests `Capybara.reset_sessions!` waits for pending requests before the fixtures teardown unpins, so the trace needs a unit of work Capybara does not count: a request that outlives its 60 second wait, or a background thread wrapped in the executor.
+
+Not modelled yet: the checkout queue and pool size, the reaper, nested pins, non-joinable transactions, sticky versus non-sticky leases, the per-connection lock.

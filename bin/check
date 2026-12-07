@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Runs every model with TLC and compares the outcome with what is expected.
+# Needs `tlc` on PATH, e.g. `nix shell nixpkgs#tlaplus -c bin/check`.
+set -u
+cd "$(dirname "$0")/.."
+status=0
+
+check() { # <dir> <module> <config> <pass|violation>
+  local out
+  out=$(cd "$1" && tlc -config "$3.cfg" "$2.tla" 2>&1)
+  local got=pass
+  grep -q "Invariant .* is violated" <<<"$out" && got=violation
+  grep -q "No error has been found" <<<"$out" || [ "$got" = violation ] || got=error
+  if [ "$got" = "$4" ]; then
+    echo "ok    $1/$3: $got"
+  else
+    echo "FAIL  $1/$3: expected $4, got $got"; echo "$out" | tail -20; status=1
+  fi
+}
+
+check active_record/pinned_lease PinnedLease before_60182    violation
+check active_record/pinned_lease PinnedLease after_60182     pass
+check active_record/pinned_lease PinnedLease unpin_in_flight violation
+exit $status
