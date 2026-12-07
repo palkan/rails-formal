@@ -12,7 +12,7 @@ This is an experiment. A model describes a design, not the Ruby code: a passing 
 nix shell nixpkgs#tlaplus -c bin/check
 ```
 
-`bin/check` runs every configuration and compares the outcome (pass, or the invariant that is violated) with the expected one. It takes about four minutes on 12 cores, most of it the temporal property of `checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
+`bin/check` runs every configuration and compares the outcome (pass, or the invariant that is violated) with the expected one. It takes about eight minutes on 12 cores, most of it the temporal properties of `checkout_ends` and `fix_checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
 
 ## Models
 
@@ -85,8 +85,10 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `before_fb13445` | the code before [fb134455f47](https://github.com/rails/rails/commit/fb134455f47), with a `reset!` that raises | `NoLeak` violated in 10 states: the reaping thread is left owning the dead thread's connection |
 | `stranded_waiter` | current main, `NoStrandedWaiter` only | violated in 15 states, see below |
 | `flush_strands_waiter` | the next row's design with `flush(0)` at any time, `NoStrandedWaiter` only | violated in 22 states, see below |
-| `atomic_wait` | a design Ruby does not have: the last attempt to make a connection and the start of the wait share a critical section | holds, with `NoStrandedWaiter` |
+| `atomic_wait` | the first half of the fix: the last attempt to make a connection and the start of the wait share a critical section | holds, with `NoStrandedWaiter` |
 | `wide` | `atomic_wait` with four clients, two of which may die | holds, 1,147,500 states |
+| `fix` | the whole fix: `atomic_wait`, and `flush` makes connections for waiting threads (`FlushTopUp`), with `flush(0)` at any time | holds, with `NoStrandedWaiter`, 125,149 states |
+| `fix_checkout_ends` | the whole fix under `FairSpec`, `CheckoutEnds` only | holds |
 
 #### Finding: a checkout can wait for its timeout on a pool that has room
 
@@ -99,6 +101,8 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 `acquire_connection` decides to wait in one critical section and starts to wait in the next. `atomic_wait` joins them and the invariant holds.
 
 `flush_strands_waiter`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away (`needs_new_connection`), `#flush` does not. It needs a connection idle for `idle_timeout` while a thread waits, which the default of 300 seconds rules out; `flush!` and `flush(0)` do not.
+
+The fix, on the branch [rails-bot/rails pool-stranded-waiters](https://github.com/rails/rails/compare/main...rails-bot:rails:pool-stranded-waiters), does both: `try_to_checkout_new_connection(checkout_timeout)` starts the wait in the critical section that finds it cannot connect, and `flush` calls `bulk_make_new_connections` for the waiting threads, up to as many as connections it took. `fix` and `fix_checkout_ends` check that design.
 
 `stranded_waiter_test.rb` reproduces both on the real pool. The first test subscribes to the start of the `checkout_wait.active_record` event, which the pool sends between the two critical sections, and lets the disconnect finish there. Neither was seen in the wild.
 

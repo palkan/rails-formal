@@ -27,6 +27,8 @@ check active_record/pool Pool checkout_ends        pass
 check active_record/pool Pool faults               pass
 check active_record/pool Pool atomic_wait          pass
 check active_record/pool Pool wide                 pass
+check active_record/pool Pool fix                  pass
+check active_record/pool Pool fix_checkout_ends    pass
 check active_record/pool Pool before_4992df6       violation LeaseRecorded
 check active_record/pool Pool before_fb13445       violation NoLeak
 check active_record/pool Pool stranded_waiter      violation NoStrandedWaiter

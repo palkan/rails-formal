@@ -8,14 +8,18 @@
    FixLease = FALSE is the code before 4992df6324f, FixReap = FALSE the code
    before fb134455f47 with a `reset!` that can raise.
    ConnectMayFail lets establishing a connection raise.
-   AtomicWait = TRUE is a design Ruby does not have: the last attempt to make
-   a connection and the start of the wait share one critical section.
+   AtomicWait and FlushTopUp are the fix proposed in rails-bot/rails
+   pool-stranded-waiters: AtomicWait makes the last attempt to make a
+   connection and the start of the wait share one critical section, and
+   FlushTopUp has `flush` make a connection for each waiting thread, up to
+   the number of connections it took, as `#remove` does.
    IdleTimeoutZero lets `flush` take a connection the moment it is idle
    (`flush!`, `flush(0)`); otherwise it only runs while no client is in the
    middle of a checkout, since idle_timeout is far longer than a checkout. *)
 EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS Clients, Reaper, Conns, None, Max, MaxDead,
-          FixLease, FixReap, ConnectMayFail, IdleTimeoutZero, AtomicWait
+          FixLease, FixReap, ConnectMayFail, IdleTimeoutZero, AtomicWait,
+          FlushTopUp
 VARIABLES conns,          \* @connections
           owner,          \* AbstractAdapter#owner, None when not in use
           avail,          \* @available, the queue's elements
@@ -30,13 +34,14 @@ VARIABLES conns,          \* @connections
           nowConnecting,  \* @now_connecting
           blocking,       \* @threads_blocking_new_connections
           reaperLock,     \* the thread holding @reaper_lock
-          gop,            \* the group operation that thread runs
+          gop,            \* the group operation that thread runs, or "flush"
           newly,          \* newly_checked_out of that operation
           err             \* an ActiveRecordError raised by lease, expire or steal!
 vars == <<conns, owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
           nowConnecting, blocking, reaperLock, gop, newly, err>>
 
 Threads == Clients \cup {Reaper}
+Min(a, b) == IF a < b THEN a ELSE b
 Sym == Permutations(Clients) \cup Permutations(Conns)
 
 Init == /\ conns = {} /\ avail = {}
@@ -99,7 +104,7 @@ Poll(t) ==
 
 \* try_to_checkout_new_connection, its first critical section. The second
 \* attempt is followed by @available.poll(checkout_timeout) in a critical
-\* section of its own; AtomicWait joins the two, which Ruby does not do.
+\* section of its own; AtomicWait joins the two.
 TryNew(t) ==
   /\ pc[t] \in {"new1", "new2"}
   /\ IF CanConnect
@@ -243,7 +248,9 @@ Reaping(t) ==
 
 \* --- bulk_make_new_connections: try_to_checkout_new_connection, checkin ---
 MkNext(t, p, n) == [p EXCEPT ![t] = IF n > 0 THEN "mk_reserve"
-                                   ELSE IF IsGroup(t) THEN "g_unlock" ELSE "reaping"]
+                                   ELSE IF IsGroup(t) THEN "g_unlock"
+                                   ELSE IF t = Reaper /\ gop = "flush" THEN "r_unlock"
+                                   ELSE "reaping"]
 MkReserve(t) ==
   /\ pc[t] = "mk_reserve"
   /\ IF CanConnect
@@ -291,16 +298,32 @@ RStart ==
                  nowConnecting, blocking, gop, newly, err>>
 
 ClientsQuiet == \A t \in Clients : pc[t] \in {"idle", "holding", "dead"}
+\* FlushTopUp: bulk_make_new_connections for the waiting threads, still under
+\* the reaper lock
 Flush ==
   /\ pc[Reaper] = "flush"
   /\ \E F \in SUBSET {c \in conns : owner[c] = None} :
-       /\ F # {} => IdleTimeoutZero \/ ClientsQuiet
-       /\ conns' = conns \ F
-       /\ avail' = avail \ F
-  /\ reaperLock' = None
+       LET need == IF FlushTopUp THEN Min(Cardinality(F), NumWaiting) ELSE 0
+       IN /\ F # {} => IdleTimeoutZero \/ ClientsQuiet
+          /\ conns' = conns \ F
+          /\ avail' = avail \ F
+          /\ IF need > 0
+               THEN /\ bulk' = [bulk EXCEPT ![Reaper] = need]
+                    /\ gop' = "flush"
+                    /\ pc' = [pc EXCEPT ![Reaper] = "mk_reserve"]
+                    /\ UNCHANGED reaperLock
+               ELSE /\ reaperLock' = None
+                    /\ pc' = [pc EXCEPT ![Reaper] = "idle"]
+                    /\ UNCHANGED <<bulk, gop>>
+  /\ UNCHANGED <<owner, lease, stale, loc, tmp, reapSet, alive,
+                 nowConnecting, blocking, newly, err>>
+
+RUnlock ==
+  /\ pc[Reaper] = "r_unlock"
+  /\ reaperLock' = None /\ gop' = "none"
   /\ pc' = [pc EXCEPT ![Reaper] = "idle"]
-  /\ UNCHANGED <<owner, lease, stale, loc, tmp, reapSet, bulk, alive,
-                 nowConnecting, blocking, gop, newly, err>>
+  /\ UNCHANGED <<conns, owner, avail, lease, stale, loc, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, newly, err>>
 
 \* --- disconnect and clear_reloadable_connections (the raising variants) ---
 \* @reaper_lock.synchronize { with_new_connections_blocked { ... } }
@@ -418,7 +441,7 @@ Next ==
        \/ GStart(t, "disconnect") \/ GStart(t, "clear")
        \/ GReap(t) \/ GLoop(t) \/ GWork(t) \/ GFail(t) \/ GEnsure(t) \/ GUnlock(t)
   \/ \E t \in Threads : Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
-  \/ RStart \/ Flush
+  \/ RStart \/ Flush \/ RUnlock
 Spec == Init /\ [][Next]_vars
 
 \* A thread that can take a step of its checkout takes it, and the clock runs:
