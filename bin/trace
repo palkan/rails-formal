@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Prints the trace TLC finds for one configuration, each state as its difference
+# from the one before: bin/trace active_record/pool Pool stranded_waiter
+cd "$(dirname "$0")/../$1" && tlc -workers 1 -difftrace -config "$3.cfg" "$2.tla" 2>&1 |
+  sed -n '/^Error: /,$p' | grep -v '^$'

@@ -5,11 +5,11 @@ set -u
 cd "$(dirname "$0")/.."
 status=0
 
-check() { # <dir> <module> <config> <pass|violation>
+check() { # <dir> <module> <config> <pass|violation> [violated invariant]
   local out
-  out=$(cd "$1" && tlc -config "$3.cfg" "$2.tla" 2>&1)
+  out=$(cd "$1" && tlc -workers auto -config "$3.cfg" "$2.tla" 2>&1)
   local got=pass
-  grep -q "Invariant .* is violated" <<<"$out" && got=violation
+  grep -q "Invariant ${5:-.*} is violated" <<<"$out" && got=violation
   grep -q "No error has been found" <<<"$out" || [ "$got" = violation ] || got=error
   if [ "$got" = "$4" ]; then
     echo "ok    $1/$3: $got"
@@ -21,4 +21,13 @@ check() { # <dir> <module> <config> <pass|violation>
 check active_record/pinned_lease PinnedLease before_60182    violation
 check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
+
+check active_record/pool Pool main                 pass
+check active_record/pool Pool faults               pass
+check active_record/pool Pool atomic_wait          pass
+check active_record/pool Pool wide                 pass
+check active_record/pool Pool before_4992df6       violation LeaseRecorded
+check active_record/pool Pool before_fb13445       violation NoLeak
+check active_record/pool Pool stranded_waiter      violation NoStrandedWaiter
+check active_record/pool Pool flush_strands_waiter violation NoStrandedWaiter
 exit $status
