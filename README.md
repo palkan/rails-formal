@@ -12,7 +12,7 @@ This is an experiment. A model describes a design, not the Ruby code: a passing 
 nix shell nixpkgs#tlaplus -c bin/check
 ```
 
-`bin/check` runs every configuration and compares the outcome (pass, or the invariant that is violated) with the expected one. It takes under a minute on 12 cores. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
+`bin/check` runs every configuration and compares the outcome (pass, or the invariant that is violated) with the expected one. It takes about four minutes on 12 cores, most of it the temporal property of `checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
 
 ## Models
 
@@ -72,19 +72,21 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `ExclusiveLease` | no connection is leased to two threads |
 | `HolderOwns` | the connection a thread holds is in the pool and owned by it: the reaper and the group operations never take a connection in use |
 | `LeaseRecorded`, `NoLeak`, `IdleIsAvailable`, `AvailIsIdle`, `Capacity` | no lost connections: the pool knows what each thread holds, a thread that is done owns nothing, an unused connection can be checked out, and the pool never exceeds its maximum |
-| `NoStrandedWaiter` | a waiting thread gets a connection or times out, and waits for its timeout only when the pool is full and nothing is available |
+| `CheckoutEnds` | a temporal property: every checkout ends, with a connection or with `ConnectionTimeoutError`. It assumes fairness (`FairSpec`): a thread that can take a step of its checkout takes it, and a thread that keeps going back to wait reaches its timeout |
+| `NoStrandedWaiter` | a thread waits for its timeout only when the pool could not serve it: in every state where all other threads are at rest, a waiting thread sees a full pool with nothing available |
 | `NoPoolError` | `lease`, `expire` and `steal!` never raise |
 
 | Configuration | Meaning | Result |
 |---|---|---|
-| `main` | current main, every invariant but `NoStrandedWaiter` | holds, 115,188 states |
+| `main` | current main, every invariant but `NoStrandedWaiter` | holds, 115,420 states |
+| `checkout_ends` | current main under `FairSpec`, `CheckoutEnds` only, without symmetry | holds |
 | `faults` | the same, with connects that raise and `flush(0)` at any time | holds |
 | `before_4992df6` | the code before [4992df6324f](https://github.com/rails/rails/commit/4992df6324f) | `LeaseRecorded` violated in 11 states: a disconnect clears the lease registry during a checkout, and the connection is stored on a lease the pool no longer holds |
 | `before_fb13445` | the code before [fb134455f47](https://github.com/rails/rails/commit/fb134455f47), with a `reset!` that raises | `NoLeak` violated in 10 states: the reaping thread is left owning the dead thread's connection |
 | `stranded_waiter` | current main, `NoStrandedWaiter` only | violated in 15 states, see below |
 | `flush_strands_waiter` | the next row's design with `flush(0)` at any time, `NoStrandedWaiter` only | violated in 22 states, see below |
 | `atomic_wait` | a design Ruby does not have: the last attempt to make a connection and the start of the wait share a critical section | holds, with `NoStrandedWaiter` |
-| `wide` | `atomic_wait` with four clients, two of which may die | holds, 1,146,582 states |
+| `wide` | `atomic_wait` with four clients, two of which may die | holds, 1,147,500 states |
 
 #### Finding: a checkout can wait for its timeout on a pool that has room
 
@@ -96,12 +98,12 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 
 `acquire_connection` decides to wait in one critical section and starts to wait in the next. `atomic_wait` joins them and the invariant holds.
 
-`flush_strands_waiter`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away (`needs_new_connection`), `#flush` does not. It needs a connection idle for `idle_timeout` while a thread waits, which the default of 300 seconds rules out; `flush!`, `flush(0)` and `idle_timeout: 0` do not.
+`flush_strands_waiter`: a checkin signals a waiting thread, and `flush` takes that connection before the thread has the monitor again. `#remove` makes a connection for a waiting thread when it takes one away (`needs_new_connection`), `#flush` does not. It needs a connection idle for `idle_timeout` while a thread waits, which the default of 300 seconds rules out; `flush!` and `flush(0)` do not.
 
-`stranded_waiter_test.rb` reproduces both on the real pool. The first test uses the `checkout_wait.active_record` notification, which the pool sends between the two critical sections, to let the disconnect finish there. Neither was seen in the wild.
+`stranded_waiter_test.rb` reproduces both on the real pool. The first test subscribes to the start of the `checkout_wait.active_record` event, which the pool sends between the two critical sections, and lets the disconnect finish there. Neither was seen in the wild.
 
 #### Link to the code
 
-`pool_invariants_stress_test.rb` checks the invariants on the real pool while six threads run the model's actions in a random order (`with_connection`, `lease_connection`, `checkout`, a thread that dies, `disconnect`, `clear_reloadable_connections`, `reap`, `flush(0)`). It passes on main, and fails with `LeaseRecorded` when the fix of 4992df6324f is taken out, the same invariant TLC reports for `before_4992df6`.
+`pool_invariants_stress_test.rb` checks the invariants on the real pool while six threads run the model's actions in a random order (`with_connection`, `lease_connection`, `checkout`, a thread that dies, `disconnect`, `clear_reloadable_connections`, `reap`, `flush(0)`). The pool has no reaper thread in this test, so the final state is at rest. It passes on main, and fails with `LeaseRecorded` when the fix of 4992df6324f is taken out, the same invariant TLC reports for `before_4992df6`.
 
 Not modelled yet: the forced variants (`disconnect!`, `clear_reloadable_connections!`, `discard!`), the maintenance work of the reaper (`prepopulate`, `retire_old_connections`, `keep_alive`, `preconnect`, `@maintaining` and `try_to_queue_for_background_connection`), `checkout_and_verify` failing, pinning (see `pinned_lease`), fibers as execution contexts, and more than one group operation queued on the reaper lock with a dead holder. Timeouts have no clock: a wait can time out at any moment.

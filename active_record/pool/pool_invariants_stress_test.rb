@@ -23,7 +23,7 @@ class PoolInvariantsStressTest < ActiveRecord::TestCase
     config = ActiveRecord::Base.connection_pool.db_config
     db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
       config.env_name, config.name,
-      config.configuration_hash.merge(max_connections: MAX, checkout_timeout: 0.02)
+      config.configuration_hash.merge(max_connections: MAX, checkout_timeout: 0.02, reaping_frequency: nil)
     )
     pool_config = ActiveRecord::ConnectionAdapters::PoolConfig.new(ActiveRecord::Base, db_config, :writing, :default)
     @pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(pool_config)

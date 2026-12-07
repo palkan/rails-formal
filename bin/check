@@ -23,6 +23,7 @@ check active_record/pinned_lease PinnedLease after_60182     pass
 check active_record/pinned_lease PinnedLease unpin_in_flight violation
 
 check active_record/pool Pool main                 pass
+check active_record/pool Pool checkout_ends        pass
 check active_record/pool Pool faults               pass
 check active_record/pool Pool atomic_wait          pass
 check active_record/pool Pool wide                 pass

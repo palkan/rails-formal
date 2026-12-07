@@ -340,10 +340,23 @@ GLoop(t) ==
                 /\ owner' = [owner EXCEPT ![c] = t]
                 /\ newly' = newly \cup {c}
                 /\ UNCHANGED <<conns, lease, pc>>
-         ELSE IF DeadOwned # {}
-           THEN ReapInline(t, "g_loop") /\ UNCHANGED newly
-           ELSE /\ pc' = [pc EXCEPT ![t] = "waiting"]
-                /\ UNCHANGED <<conns, owner, avail, lease, newly>>
+         \* acquire_connection goes on under the monitor: reap, poll again,
+         \* and wait when that gave nothing
+         ELSE \E K \in SUBSET DeadOwned :
+                LET av == avail \cup K
+                    freed == [c \in Conns |-> IF c \in DeadOwned THEN None ELSE owner[c]]
+                IN /\ conns' = conns \ (DeadOwned \ K)
+                   /\ lease' = Unlease(DeadOwned)
+                   /\ IF Cardinality(av) > NumWaiting
+                        THEN \E c \in av :
+                               /\ avail' = av \ {c}
+                               /\ owner' = [freed EXCEPT ![c] = t]
+                               /\ newly' = newly \cup {c}
+                               /\ pc' \in SignalN(pc, Cardinality(K))
+                        ELSE /\ avail' = av
+                             /\ owner' = freed
+                             /\ pc' \in {[q EXCEPT ![t] = "waiting"] : q \in SignalN(pc, Cardinality(K))}
+                             /\ UNCHANGED newly
   /\ UNCHANGED <<stale, loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, err>>
 
@@ -408,6 +421,12 @@ Next ==
   \/ RStart \/ Flush
 Spec == Init /\ [][Next]_vars
 
+\* A thread that can take a step of its checkout takes it, and the clock runs:
+\* a thread that keeps going back to wait reaches its timeout.
+Checkout(t) == \/ Poll(t) \/ TryNew(t) \/ Connect(t) \/ Store(t) \/ Wake(t)
+               \/ Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
+FairSpec == Spec /\ \A t \in Clients : WF_vars(Checkout(t)) /\ SF_vars(Expire(t))
+
 \* --- invariants ---
 Holding(t) == pc[t] = "holding"
 
@@ -426,9 +445,12 @@ IdleIsAvailable == blocking = 0 => \A c \in conns : owner[c] = None => c \in ava
 AvailIsIdle == avail \subseteq {c \in conns : owner[c] = None}
 Capacity == Cardinality(conns) + nowConnecting <= Max
 
-\* A waiting thread gets a connection or times out, and it never waits for
-\* its timeout while the pool could serve it: once every other thread is at
-\* rest, nothing is available and the pool is full.
+\* A checkout ends: the thread gets a connection or ConnectionTimeoutError.
+\* A temporal property, checked under FairSpec.
+CheckoutEnds == \A t \in Clients : pc[t] = "poll1" ~> pc[t] \in {"holding", "idle"}
+
+\* A thread never waits for its timeout while the pool could serve it: once
+\* every other thread is at rest, nothing is available and the pool is full.
 Quiescent == \A t \in Threads : pc[t] \in {"idle", "holding", "waiting", "dead"}
 NoStrandedWaiter ==
   Quiescent => \A t \in Threads : pc[t] = "waiting" =>

@@ -28,6 +28,7 @@ class StrandedWaiterTest < ActiveRecord::TestCase
   # disconnect, and starts to wait only after the disconnect has counted the
   # waiting threads. Nothing wakes it, though the pool is empty.
   test "a checkout that races a disconnect waits for its timeout on an empty pool" do
+    pool = @pool
     release = Queue.new
     holder = Thread.new { @pool.with_connection { release.pop } }
     wait_until { @pool.stat[:busy] == 1 }
@@ -36,21 +37,25 @@ class StrandedWaiterTest < ActiveRecord::TestCase
     disconnecter = Thread.new { @pool.disconnect }
     wait_until { @pool.num_waiting_in_queue == 1 }
 
-    # The pool calls this between deciding to wait and waiting.
+    # The pool starts this event between deciding to wait and waiting: the
+    # disconnect finishes there.
     stat = nil
-    subscriber = ActiveSupport::Notifications.subscribe("checkout_wait.active_record") do |*, payload|
-      next unless payload[:connection_pool].equal?(@pool) && stat.nil?
+    listener = Object.new
+    listener.define_singleton_method(:start) do |_name, _id, _payload|
       release << true
       disconnecter.join
-      stat = @pool.stat
+      stat = pool.stat
     end
+    listener.define_singleton_method(:finish) { |_name, _id, _payload| }
+    subscriber = ActiveSupport::Notifications.subscribe("checkout_wait.active_record", listener)
 
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     error = assert_raises(ActiveRecord::ConnectionTimeoutError) { @pool.checkout }
     waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
-    assert_equal 0, stat[:connections], "the pool had no connection when the wait began"
-    assert_operator stat[:connections], :<, @pool.max_connections
+    assert_not_predicate disconnecter, :alive?, "the disconnect was over when the wait began"
+    assert_equal 0, stat[:connections], "and the pool had no connection"
+    assert_equal 0, stat[:waiting]
     assert_operator waited, :>=, 0.5
     assert_match(/all pooled connections were in use/, error.message)
   ensure

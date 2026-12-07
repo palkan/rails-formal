@@ -11,11 +11,11 @@
   - A unit of work in flight when a test unpins its connection keeps a lease on a connection another thread can check out. A streaming response in a system test reaches it.
   - A checkout that races a `disconnect` can wait for its whole timeout and raise, on an empty pool with room for a connection.
   - The same after a `flush` takes the connection a waiting thread was signalled for.
-- **What holds.** On three threads, the reaper and two connections, across all 115,188 reachable states: no connection is leased to two threads, none is lost, the pool never exceeds its size, and the reaper and `disconnect` never take a connection in use.
+- **What holds.** On three threads, the reaper and two connections, across all 115,420 reachable states: no connection is leased to two threads, none is lost, the pool never exceeds its size, every checkout ends with a connection or a timeout, and the reaper and `disconnect` never take a connection in use.
 
 ## What it costs
 
-- **Size:** two models, 510 lines of TLA+, 11 configurations. `bin/check` runs them in 40 seconds on 12 cores.
+- **Size:** two models, 530 lines of TLA+, 12 configurations. `bin/check` runs them in about four minutes on 12 cores.
 - **Tools:** TLC is one jar and needs Java; nothing is added to the Gemfile.
 - **Skill:** reading a model takes an afternoon to learn, writing one a few days. A model is a second description of the design and can drift from the code. Three things limit that:
   - each model maps its actions to Ruby methods;
