@@ -39,6 +39,6 @@ Invariant `LeaseOwned`: a thread never holds a lease on a connection that is nei
 
 `unpin_in_flight_test.rb` reproduces the last trace on the real pool (rails/rails `442cd549ef8`): the borrowing thread keeps its lease after the unpin, another thread checks the same connection out, and the unit of work ends with `Cannot expire connection, it is not currently leased`.
 
-Whether applications reach it is open. In system tests `Capybara.reset_sessions!` waits for pending requests before the fixtures teardown unpins, so the trace needs a unit of work Capybara does not count: a request that outlives its 60 second wait, or a background thread wrapped in the executor.
+`streaming_across_teardown_test.rb` reaches it through a real request. Capybara counts a request as pending only until the app returns its response, so `Capybara.reset_sessions!` does not wait for a body that is still streaming, while `ActionDispatch::Executor` completes only when the body is closed. A body that touches the database after the test ended then either writes on the unpinned connection, outside any transaction, so the row stays in the database and the unit of work ends with `Cannot expire connection`, or writes into the next test's transaction. Observed on SQLite with a Rack app; not yet tried with a browser driver or `ActionController::Live`.
 
 Not modelled yet: the checkout queue and pool size, the reaper, nested pins, non-joinable transactions, sticky versus non-sticky leases, the per-connection lock.
