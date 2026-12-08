@@ -83,7 +83,12 @@ class PinnedDisconnectTest < ActiveRecord::TestCase
     disconnecter = Thread.new { Thread.stop; @pool.disconnect }
     Thread.pass until disconnecter.stop?
     disconnecter.run
-    Thread.pass until rounds > @pool.max_connections
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    until rounds > @pool.max_connections
+      flunk "disconnect ended after #{rounds} rounds" unless disconnecter.alive?
+      flunk "disconnect made #{rounds} rounds in 5 seconds" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      Thread.pass
+    end
     resume << true
     other = other.value
 
@@ -91,6 +96,8 @@ class PinnedDisconnectTest < ActiveRecord::TestCase
     assert_predicate other, :in_use?
   ensure
     disconnecter&.kill&.join
+    resume << true
+    other.join if other.is_a?(Thread)
   end
 
   private
