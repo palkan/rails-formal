@@ -285,7 +285,7 @@ Reaping(t) ==
               \/ /\ conns' = conns \ {c}                      \* remove
                  /\ owner' = [owner EXCEPT ![c] = IF @ = t THEN None ELSE @]
                  /\ reapSet' = [reapSet EXCEPT ![t] = @ \ {c}]
-                 /\ IF NumWaiting > 0                         \* needs_new_connection
+                 /\ IF NumWaiting > maintaining               \* needs_new_connection
                       THEN /\ bulk' = [bulk EXCEPT ![t] = 1]
                            /\ pc' = [pc EXCEPT ![t] = "mk_reserve"]
                       ELSE UNCHANGED <<bulk, pc>>
@@ -600,8 +600,12 @@ GWork(t) ==
             /\ stale' = [u \in Threads |->
                            u \in Clients /\ u # t /\ pc[u] \notin {"idle", "holding", "dead"}]
        ELSE /\ \E R \in SUBSET conns : conns' = conns \ R         \* requires_reloading?
+            \* steal! clears the lease of another owner, checkin the caller's
+            \* own, unless that is the pinned connection
             /\ lease' = [u \in Threads |->
-                           IF lease[u] \in conns /\ (owner[lease[u]] = u \/ u = t)
+                           IF /\ lease[u] \in conns
+                              /\ \/ u # t /\ owner[lease[u]] = u
+                                 \/ u = t /\ lease[u] # pinned
                              THEN None ELSE lease[u]]
             /\ UNCHANGED stale
   /\ UNCHANGED <<loc, tmp, reapSet, bulk, alive,
@@ -710,10 +714,10 @@ MaintainingCounts == maintaining = Cardinality({m \in Threads : pc[m] = "m_work"
 \* operation's loop ends.
 PinnedHeld == pinned # None => owner[pinned] # None /\ pinned \notin avail
 \* A group operation that does not force its way has every connection when it
-\* goes on, and its loop ends: it never counts more connections than the pool
-\* can have.
+\* goes on, and it never counts more connections than the pool can have. Once
+\* it has, its loop cannot end: the count only grows.
 GroupWaits == \A t \in Clients :
                 IsGroup(t) /\ pc[t] = "g_work" /\ ~ForcedOp
                   => \A c \in conns : owner[c] = t \/ c = pinned
-GroupLoopEnds == collected <= Max
+CollectedBounded == collected <= Max
 =============================================================================

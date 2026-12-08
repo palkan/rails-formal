@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Reproduces on the real pool the traces TLC finds for GroupWaits and
-# GroupLoopEnds (pinned_disconnect.cfg and pinned_disconnect_spins.cfg). Copy
+# CollectedBounded (pinned_disconnect.cfg and pinned_disconnect_spins.cfg). Copy
 # into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/pinned_disconnect_test.rb
@@ -72,8 +72,18 @@ class PinnedDisconnectTest < ActiveRecord::TestCase
     connecting.pop
     @pool.pin_connection!(true)
 
-    disconnecter = Thread.new { @pool.disconnect }
-    sleep 0.05 # some rounds of the loop
+    # The rounds of disconnect's loop, each a checkout of the pinned connection.
+    rounds = 0
+    disconnecter = nil
+    @pool.define_singleton_method(:checkout) do |*args|
+      rounds += 1 if Thread.current.equal?(disconnecter)
+      super(*args)
+    end
+
+    disconnecter = Thread.new { Thread.stop; @pool.disconnect }
+    Thread.pass until disconnecter.stop?
+    disconnecter.run
+    Thread.pass until rounds > @pool.max_connections
     resume << true
     other = other.value
 

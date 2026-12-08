@@ -36,7 +36,7 @@ check active_record/pool Pool maintenance_checkout_ends pass
 check active_record/pool Pool pinned                    pass
 check active_record/pool Pool forced_maintenance        violation MaintainingCounts
 check active_record/pool Pool pinned_disconnect         violation GroupWaits
-check active_record/pool Pool pinned_disconnect_spins   violation GroupLoopEnds
+check active_record/pool Pool pinned_disconnect_spins   violation CollectedBounded
 check active_record/pool Pool pinned_unpin_in_flight    violation HolderOwns
 check active_record/pool Pool before_4992df6       violation LeaseRecorded
 check active_record/pool Pool before_fb13445       violation NoLeak

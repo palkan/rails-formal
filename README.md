@@ -73,16 +73,16 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 
 | Invariant | Meaning |
 |---|---|
-| `ExclusiveLease` | no connection is leased to two threads |
-| `HolderOwns` | the connection a thread holds is in the pool and owned by it: the reaper and the group operations never take a connection in use |
-| `LeaseRecorded`, `NoLeak`, `IdleIsAvailable`, `AvailIsIdle`, `Capacity` | no lost connections: the pool knows what each thread holds, a thread that is done owns nothing, an unused connection can be checked out, and the pool never exceeds its maximum |
+| `ExclusiveLease` | no connection is leased to two threads, except the pinned one, which is shared |
+| `HolderOwns` | the connection a thread holds is in the pool and owned by it: the reaper and the group operations never take a connection in use. The pinned connection is exempt: its borrowers do not own it |
+| `LeaseRecorded`, `NoLeak`, `IdleIsAvailable`, `AvailIsIdle`, `Capacity` | no lost connections: the pool knows what each thread holds, a thread that is done owns nothing, an unused connection can be checked out, and the pool never exceeds its maximum. The first two exempt the pinned connection |
 | `CheckoutEnds` | a temporal property: every checkout ends, with a connection or with `ConnectionTimeoutError`. It assumes fairness (`FairSpec`): a thread that can take a step of its checkout takes it, and a thread that keeps going back to wait reaches its timeout |
 | `NoStrandedWaiter` | a thread waits for its timeout only when the pool could not serve it: in every state where all other threads are at rest, a waiting thread sees a full pool with nothing available |
 | `NoPoolError` | `lease`, `expire` and `steal!` never raise |
 | `MaintainingCounts` | `@maintaining` is the number of connections under maintenance |
 | `PinnedHeld` | the pinned connection is in use and never in the queue |
 | `GroupWaits` | a `disconnect` or `clear_reloadable_connections` goes on only once it has every connection of the pool |
-| `GroupLoopEnds` | its loop ends: it never counts more connections than the pool can have |
+| `CollectedBounded` | it never counts more connections than the pool can have. A safety check, not termination: once the count is past the pool's size it only grows, and the loop cannot end |
 
 | Configuration | Meaning | Result |
 |---|---|---|
@@ -99,12 +99,12 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `fix_checkout_ends` | the whole fix under `FairSpec`, `CheckoutEnds` only | holds |
 | `maintenance` | current main with one executor thread doing maintenance, `min_connections: 1` and `prepopulate` | holds, 1,514,294 states |
 | `maintenance_sync` | the same with the reaper thread doing the maintenance, under the reaper lock | holds |
-| `maintenance_fix` | the whole fix with an executor thread doing maintenance | holds, with `NoStrandedWaiter` |
+| `maintenance_fix` | the whole fix with an executor thread doing maintenance and `flush(0)` at any time | holds, with `NoStrandedWaiter` |
 | `maintenance_checkout_ends` | two clients and an executor thread under `FairSpec`, `CheckoutEnds` only | holds |
-| `pinned` | current main, a thread may pin its connection; nobody borrows it at unpin, and no group operation runs while it is pinned | holds, 496,858 states |
+| `pinned` | current main, a thread may pin its connection. Two assumptions: no other thread borrows it at unpin, and no `disconnect` or `clear_reloadable_connections` runs while it is pinned | holds, 496,858 states |
 | `forced_maintenance` | `maintenance` with `disconnect!` and `clear_reloadable_connections!`, `MaintainingCounts` only | violated in 17 states, see below |
 | `pinned_disconnect` | `pinned` with group operations while a connection is pinned, `GroupWaits` only | violated in 12 states, see below |
-| `pinned_disconnect_spins` | the same, `GroupLoopEnds` only | violated in 14 states, see below |
+| `pinned_disconnect_spins` | the same, `CollectedBounded` only | violated in 14 states, see below |
 | `pinned_unpin_in_flight` | `pinned` with an unpin while another thread borrows the connection | `HolderOwns` violated in 11 states: the trace of `pinned_lease/unpin_in_flight`, here with the queue |
 
 #### Finding: a checkout can wait for its timeout on a pool that has room
