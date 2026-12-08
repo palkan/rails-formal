@@ -5,11 +5,15 @@ set -u
 cd "$(dirname "$0")/.."
 status=0
 
-check() { # <dir> <module> <config> <pass|violation> [violated invariant]
+check() { # <dir> <module> <config> <pass|violation> [violated invariant or action property, or "temporal"]
   local out
   out=$(cd "$1" && tlc -workers auto -config "$3.cfg" "$2.tla" 2>&1)
   local got=pass
-  grep -q "Invariant ${5:-.*} is violated" <<<"$out" && got=violation
+  if [ "${5:-}" = temporal ]; then
+    grep -q "Temporal properties were violated" <<<"$out" && got=violation
+  else
+    grep -Eq "(Invariant|Action property) ${5:-.*} is violated" <<<"$out" && got=violation
+  fi
   grep -q "No error has been found" <<<"$out" || [ "$got" = violation ] || got=error
   if [ "$got" = "$4" ]; then
     echo "ok    $1/$3: $got"
@@ -34,6 +38,18 @@ check active_record/pool Pool maintenance_sync          pass
 check active_record/pool Pool maintenance_fix           pass
 check active_record/pool Pool maintenance_checkout_ends pass
 check active_record/pool Pool pinned                    pass
+check active_record/pool Pool fibers                    pass
+check active_record/pool Pool discard                   pass
+check active_record/pool Pool dead_reclaimed            pass
+check active_record/pool Pool group_signalled_first     pass
+check active_record/pool Pool pinned_disconnect_fix     pass
+check active_record/pool Pool pinned_disconnect_fix_deadlock violation NoLockCycle
+check active_record/pool Pool pinned_clear_orphan       violation AvailIsIdle
+check active_record/pool Pool before_9dbbff9            violation LockExcludes
+check active_record/pool Pool pinned_disconnect_deadlock violation NoLockCycle
+check active_record/pool Pool fibers_no_bias            violation GroupSignalledFirst
+check active_record/pool Pool fibers_abandoned          violation temporal
+check active_record/pool Pool discard_during_connect    violation DiscardedGivesNothing
 check active_record/pool Pool forced_maintenance        violation MaintainingCounts
 check active_record/pool Pool pinned_disconnect         violation GroupWaits
 check active_record/pool Pool pinned_disconnect_spins   violation CollectedBounded

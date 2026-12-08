@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the traces TLC finds for GroupWaits and
-# CollectedBounded (pinned_disconnect.cfg and pinned_disconnect_spins.cfg). Copy
+# Reproduces on the real pool the traces TLC finds for GroupWaits,
+# CollectedBounded and NoLockCycle (pinned_disconnect.cfg,
+# pinned_disconnect_spins.cfg and pinned_disconnect_deadlock.cfg). Copy
 # into activerecord/test/cases/ of a rails/rails checkout and run:
 #
 #   cd activerecord && bin/test test/cases/pinned_disconnect_test.rb
@@ -98,6 +99,43 @@ class PinnedDisconnectTest < ActiveRecord::TestCase
     disconnecter&.kill&.join
     resume << true
     other.join if other.is_a?(Thread)
+  end
+
+  # checkout takes the pinned connection's lock, then the pool's monitor.
+  # disconnect calls checkout with the monitor held, so it takes them in the
+  # other order. Neither wait has a timeout.
+  test "with a pinned connection, disconnect and a checkout in another thread deadlock" do
+    @pool.lease_connection
+    @pool.pin_connection!(true)
+    pinned = @pool.lease_connection
+
+    has_lock = Queue.new
+    go = Queue.new
+    borrower = Thread.new do
+      pinned.lock.synchronize do # the first thing checkout does
+        has_lock << true
+        go.pop
+        @pool.checkout
+      end
+    end
+    has_lock.pop
+
+    in_monitor = Queue.new
+    disconnecter = Thread.new do
+      @pool.synchronize do # the scheduler: disconnect gets the monitor first
+        in_monitor << true
+        Thread.pass until go.empty? && go.num_waiting == 0 && borrower.status == "sleep"
+        @pool.disconnect
+      end
+    end
+    in_monitor.pop
+    go << true
+
+    assert_nil disconnecter.join(1), "disconnect is still waiting, 5 times its timeout later"
+    assert_nil borrower.join(0.1), "and so is the checkout"
+  ensure
+    disconnecter&.kill&.join
+    borrower&.kill&.join
   end
 
   private

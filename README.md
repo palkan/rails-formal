@@ -12,7 +12,7 @@ This is an experiment. A model describes a design, not the Ruby code: a passing 
 nix shell nixpkgs#tlaplus -c bin/check
 ```
 
-`bin/check` runs every configuration and compares the outcome (pass, or the invariant that is violated) with the expected one. It takes about ten minutes on 12 cores, nine of them the temporal properties of `checkout_ends` and `fix_checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
+`bin/check` runs every configuration and compares the outcome (pass, or the property that is violated) with the expected one. It takes about twelve minutes on 12 cores, nine of them the temporal properties of `checkout_ends` and `fix_checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
 
 ## Models
 
@@ -63,13 +63,18 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `RStart`, `Flush`, `Prepopulate`, `RUnlock` | the reaper thread: `pool.reaper_lock { pool.reap; pool.flush; pool.prepopulate; ... }` |
 | `WStart`, `MPick`, `MReturn` | `#sequential_maintenance` behind `#retire_old_connections`, `#keep_alive` and `#preconnect`: `#checkout_for_maintenance`, the work outside the monitor, `#return_from_maintenance`. An executor thread runs it (`Workers`), or the reaper thread itself (`SyncMaint`) |
 | `Bg` | `#try_to_queue_for_background_connection` |
-| `Pin`, `PinEnter`, `Unpin`, `Unpinned` | `#pin_connection!`, the pinned branch of `#checkout`, `#unpin_connection!` and its `checkin` |
+| `Pin`, `NestedPin`, `UnpinA`, `Unpinned` | `#pin_connection!` and `#unpin_connection!` with `@pinned_connections_depth`, and the `checkin` of the last unpin |
+| `PinLock`, `PinEnter` | the pinned branch of `#checkout`: `@pinned_connection.lock.synchronize`, then `synchronize` |
+| `GBlock`, `GResume` | a group operation that takes the pinned connection's lock while it has the monitor: in `#checkout_for_exclusive_access`, and in `conn.disconnect!` |
+| `Discard`, `ConnectDiscarded` | `#discard!`, and the second critical section of `#try_to_checkout_new_connection` on a discarded pool |
+| `FiberIsolation` | `isolation_level = :fiber`: `Die` leaves the owner `alive?`, and `SignalOne` prefers nobody |
 | `GStart`, `GEnsure`, `GUnlock` | `#with_exclusively_acquired_all_connections` and `#with_new_connections_blocked` |
 | `GReap`, `GLoop`, `GFail` | `#attempt_to_checkout_all_existing_connections` and `#checkout_for_exclusive_access` |
 | `GWork` | the block of `#disconnect` (with `LeaseRegistry#clear`) or of `#clear_reloadable_connections`; with `Forced`, of `#disconnect!` and `#clear_reloadable_connections!`, which go on after `ExclusiveConnectionTimeoutError` |
 | `owner`, `lease`, `stale` | `AbstractAdapter#owner`, `Lease#connection`, `Lease#terminated?` |
 | `nowConnecting`, `blocking`, `reaperLock` | `@now_connecting`, `@threads_blocking_new_connections`, `@reaper_lock` |
 | `maintaining`, `pinned`, `collected` | `@maintaining`, `@pinned_connection`, `collected_conns.size` |
+| `plock`, `depth`, `discarded` | who is inside `@pinned_connection.lock`, `@pinned_connections_depth`, `discarded?` |
 
 | Invariant | Meaning |
 |---|---|
@@ -82,6 +87,11 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `MaintainingCounts` | `@maintaining` is the number of connections under maintenance |
 | `PinnedHeld` | the pinned connection is in use and never in the queue |
 | `GroupWaits` | a `disconnect` or `clear_reloadable_connections` goes on only once it has every connection of the pool |
+| `LockExcludes` | one thread at a time is inside the pinned connection's lock |
+| `NoLockCycle` | no thread waits for the pinned connection's lock while it has the pool's monitor. In the model whoever holds that lock needs the monitor next, so such a wait never ends |
+| `GroupSignalledFirst` | a property of steps: a signal goes to a waiting group operation before any other waiting thread |
+| `DeadReclaimed` | a temporal property: the connection of a thread that ended is taken back. It assumes the reaper thread keeps running (`ReaperSpec`) |
+| `DiscardedIsEmpty`, `DiscardedGivesNothing` | `discard!` leaves the pool empty, and no checkout returns a connection after it |
 | `CollectedBounded` | it never counts more connections than the pool can have. A safety check, not termination: once the count is past the pool's size it only grows, and the loop cannot end |
 
 | Configuration | Meaning | Result |
@@ -101,11 +111,23 @@ Checkout, checkin, the reaper and the group operations of `ConnectionPool`, as o
 | `maintenance_sync` | the same with the reaper thread doing the maintenance, under the reaper lock | holds |
 | `maintenance_fix` | the whole fix with an executor thread doing maintenance and `flush(0)` at any time | holds, with `NoStrandedWaiter` |
 | `maintenance_checkout_ends` | two clients and an executor thread under `FairSpec`, `CheckoutEnds` only | holds |
-| `pinned` | current main, a thread may pin its connection. Two assumptions: no other thread borrows it at unpin, and no `disconnect` or `clear_reloadable_connections` runs while it is pinned | holds, 496,858 states |
+| `pinned` | current main, a thread may pin its connection. Two assumptions: no other thread borrows it at unpin, and no `disconnect` or `clear_reloadable_connections` runs while it is pinned | holds, 517,172 states |
 | `forced_maintenance` | `maintenance` with `disconnect!` and `clear_reloadable_connections!`, `MaintainingCounts` only | violated in 17 states, see below |
 | `pinned_disconnect` | `pinned` with group operations while a connection is pinned, `GroupWaits` only | violated in 12 states, see below |
 | `pinned_disconnect_spins` | the same, `CollectedBounded` only | violated in 14 states, see below |
-| `pinned_unpin_in_flight` | `pinned` with an unpin while another thread borrows the connection | `HolderOwns` violated in 11 states: the trace of `pinned_lease/unpin_in_flight`, here with the queue |
+| `pinned_unpin_in_flight` | `pinned` with an unpin while another thread borrows the connection | `HolderOwns` violated in 12 states: the trace of `pinned_lease/unpin_in_flight`, here with the queue |
+| `before_9dbbff9` | the code before [9dbbff98885](https://github.com/rails/rails/commit/9dbbff98885): a nested pin installs a new lock | `LockExcludes` violated in 12 states: a thread is inside the old lock when another enters the new one |
+| `pinned_disconnect_deadlock` | `pinned_disconnect`, `NoLockCycle` only | violated in 12 states, see below |
+| `pinned_clear_orphan` | `pinned_disconnect` with no pin or unpin during a group operation, `AvailIsIdle` only | violated in 15 states, see below |
+| `pinned_disconnect_fix` | the fix of [rails/rails#60257](https://github.com/rails/rails/pull/60257) (`CountPinnedOnce`), under three assumptions: only the thread that pinned runs a group operation, nobody pins or unpins during one, and the pinned connection does not require reloading | holds, every invariant but `NoLockCycle`, 615,298 states. Without the fix the same configuration violates ten of them |
+| `pinned_disconnect_fix_deadlock` | the same, `NoLockCycle` only | violated in 13 states: the fix leaves the deadlock |
+| `fibers` | current main under fiber isolation | holds, 102,310 states |
+| `fibers_no_bias` | the same, `GroupSignalledFirst` only | violated in 19 states, see below |
+| `group_signalled_first` | current main under thread isolation, `GroupSignalledFirst` only | holds |
+| `dead_reclaimed` | two clients under `ReaperSpec`, `DeadReclaimed` only | holds |
+| `fibers_abandoned` | the same under fiber isolation | violated, see below |
+| `discard` | current main with `discard!` at any time, `DiscardedIsEmpty` and `Capacity` | holds |
+| `discard_during_connect` | the same, `DiscardedGivesNothing` only | violated in 6 states, see below |
 
 #### Finding: a checkout can wait for its timeout on a pool that has room
 
@@ -131,7 +153,7 @@ The fix, on the branch [rails-bot/rails pool-stranded-waiters](https://github.co
 2. `disconnect!` cannot get that connection within twice `checkout_timeout`, gives up waiting, steals it, checks it in and drops it.
 3. The maintenance work returns. `return_from_maintenance` raises in `conn.expire`, "Cannot expire connection, it is not currently leased", one line before `@maintaining -= 1`.
 
-`@maintaining` stays at 1 for the life of the pool. `try_to_queue_for_background_connection` then takes a checkout that finds the queue empty, with no other thread waiting, for one that should wait for the connection under maintenance: it waits `checkout_timeout` and raises instead of making a connection. A second checkout that arrives during that wait does make one. It needs maintenance work that outlasts twice `checkout_timeout`, 10 seconds by default, as on a database that stopped answering. `maintenance_leak_test.rb` reproduces it: after the `disconnect!`, two checkouts in a row time out on an empty pool. Not seen in the wild.
+`@maintaining` stays at 1 for the life of the pool. `try_to_queue_for_background_connection` then takes a checkout that finds the queue empty, with no other thread waiting, for one that should wait for the connection under maintenance: it waits `checkout_timeout` and raises instead of making a connection. A second checkout that arrives during that wait does make one. It needs maintenance work that outlasts twice `checkout_timeout`, 10 seconds by default, as on a database that stopped answering. `maintenance_leak_test.rb` reproduces it: after the `disconnect!`, two checkouts in a row time out on an empty pool. Not seen in the wild. [rails/rails#60256](https://github.com/rails/rails/pull/60256) counts `@maintaining` down in an `ensure`.
 
 #### Finding: with a pinned connection, `disconnect` does not wait for the other connections
 
@@ -140,10 +162,34 @@ The fix, on the branch [rails-bot/rails pool-stranded-waiters](https://github.co
 - `pinned_disconnect`: the pool has the pinned connection and one another thread uses. The second `checkout` returns the pinned connection again, the sizes are equal, and `disconnect` steals and disconnects the connection the other thread is using. Without the pin it waits and raises `ExclusiveConnectionTimeoutError`.
 - `pinned_disconnect_spins`: another thread is establishing a connection (`@now_connecting` is 1), so the loop goes on, and counts past the number of connections. The sizes are never equal again, and the pinned `checkout` never waits, so there is no timeout: `disconnect` spins on the monitor.
 
-`pinned_disconnect_test.rb` reproduces both. Pinning is what transactional tests do, so this is about test suites: a test that calls `disconnect` or `clear_reloadable_connections` on a pool with more than its pinned connection. Not seen in the wild.
+- `pinned_disconnect_deadlock`: `checkout` takes the pinned connection's lock, then the pool's monitor. `disconnect` calls `checkout` with the monitor held, and later `disconnect!` on the pinned connection, so it takes them in the other order. A `disconnect` and a checkout in another thread can each hold one and wait for the other. Neither wait has a timeout.
+
+`pinned_disconnect_test.rb` reproduces all three. For the deadlock the test holds the lock and the monitor by hand to get the order the model found. Pinning is what transactional tests do, so this is about test suites: a test that calls `disconnect` or `clear_reloadable_connections` on a pool with more than its pinned connection, or while another thread checks out. Not seen in the wild.
+
+[rails/rails#60257](https://github.com/rails/rails/pull/60257) fixes the first two: the pinned connection is counted up front, and the others are taken from the queue. `pinned_disconnect_fix` checks that design under the assumptions in its row. The deadlock is still there with it (`pinned_disconnect_fix_deadlock`), through `disconnect!` on the pinned connection.
+
+Two things the model shows without those assumptions, and that no Ruby test here confirms:
+
+- A group operation by a thread other than the one that pinned steals the pinned connection and keeps owning it, since `checkin` does nothing for the pinned connection.
+- A pin or an unpin during a group operation changes what it has to collect under its feet.
+
+#### Finding: `clear_reloadable_connections` and then unpin leave a connection in the queue that the pool does not have
+
+`pinned_clear_orphan`: `clear_reloadable_connections` deletes the connections that require reloading from `@connections`, the pinned one included. Every SQLite connection requires reloading. The next `checkout` puts the pinned connection back. When there is none before the unpin, `unpin_connection!` checks the connection in: it is in the queue and not in `@connections`. The pool hands it out and does not count it, so a pool of one gives out two connections. `pinned_clear_orphan_test.rb` reproduces it. Not seen in the wild.
+
+#### Finding: under fiber isolation, a waiting `disconnect` is not served first, and an abandoned fiber keeps its connection
+
+- `fibers_no_bias`: `BiasableQueue` lets a group operation that waits for a connection go ahead of the threads already waiting. `BiasedConditionVariable#wait` finds the preferred one with `Thread.current == @preferred_thread`, and `with_a_bias_for` is given `IsolatedExecutionState.context`, which is a `Fiber` under fiber isolation. They are never equal, so nobody is preferred: a `disconnect` behind a waiting checkout raises `ExclusiveConnectionTimeoutError` where under thread isolation it goes first.
+- `fibers_abandoned`: `reap` takes back the connections whose owner is not `alive?`. A thread that ended is not. A fiber that was abandoned while suspended still is, so its connection is never reaped.
+
+`fiber_isolation_test.rb` shows both, each next to the same scenario under thread isolation. The second may be a known limit and not a bug. Not seen in the wild.
+
+#### Finding: a checkout that was connecting when the pool is discarded gets a connection nobody owns
+
+`discard_during_connect`: `try_to_checkout_new_connection` finds the pool discarded in its second critical section, calls `conn.discard!`, does not lease the connection, and still returns it. `discard_during_connect_test.rb` reproduces it. `discard!` is meant for the child of a fork, where no other thread survives, so it takes a `discard!` called by hand while another thread connects.
 
 #### Link to the code
 
 `pool_invariants_stress_test.rb` checks the invariants on the real pool while six threads run the model's actions in a random order (`with_connection`, `lease_connection`, `checkout`, a thread that dies, `disconnect`, `clear_reloadable_connections`, `reap`, `flush(0)`). The pool has no reaper thread in this test, so the final state is at rest. It passes on main, and fails with `LeaseRecorded` when the fix of 4992df6324f is taken out, the same invariant TLC reports for `before_4992df6`.
 
-Not modelled yet: `discard!`, what the forced variants do to the threads they take connections from (only `MaintainingCounts` is checked with them), what tells the three kinds of maintenance apart (which idle connection each picks, and what it does to it), more than one executor thread, `checkout_and_verify` failing, nested pins and the pinned connection's lock, units of work and transactions on the pinned connection (see `pinned_lease`), fibers as execution contexts, and more than one group operation queued on the reaper lock with a dead holder. Timeouts have no clock: a wait can time out at any moment.
+Not modelled yet: what the forced variants do to the threads they take connections from (only `MaintainingCounts` is checked with them), what tells the three kinds of maintenance apart (which idle connection each picks, and what it does to it), more than one executor thread, `checkout_and_verify` failing, statements that take the pinned connection's lock (only `checkout`, `unpin_connection!` and the group operations take it here), units of work and transactions on the pinned connection (see `pinned_lease`), anything a discarded pool does besides finishing a connect, `discard!` after a fork, fibers that share a thread (a fiber is modelled as a thread whose owner stays alive and that the queue does not prefer), and more than one group operation queued on the reaper lock with a dead holder. Timeouts have no clock: a wait can time out at any moment.
