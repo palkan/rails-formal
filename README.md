@@ -6,10 +6,16 @@ This is an experiment. A model describes a design, not the Ruby code: a passing 
 
 ## Running
 
-`tlc` must be on `PATH`. With Nix:
+`tlc` is expected to be on `PATH`. With Nix:
 
 ```sh
 nix shell nixpkgs#tlaplus -c bin/check
+```
+
+To use another TLC-compatible command or provide a path to your custom `tlc` build, set `TLC_BIN`. For example, to use [manyan](https://github.com/soasme/manyan):
+
+```sh
+TLC_BIN=manyan bin/check
 ```
 
 `bin/check` runs every configuration and compares the outcome (pass, or the property that is violated) with the expected one. It takes about twelve minutes on 12 cores, nine of them the temporal properties of `checkout_ends` and `fix_checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.

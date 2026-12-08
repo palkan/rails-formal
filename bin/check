@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Runs every model with TLC and compares the outcome with what is expected.
 # Needs `tlc` on PATH, e.g. `nix shell nixpkgs#tlaplus -c bin/check`.
+# Set TLC_BIN to use another TLC-compatible command.
 set -u
+TLC_BIN=${TLC_BIN:-tlc}
 cd "$(dirname "$0")/.."
 status=0
 
 check() { # <dir> <module> <config> <pass|violation> [violated invariant or action property, or "temporal"]
   local out
-  out=$(cd "$1" && tlc -workers auto -config "$3.cfg" "$2.tla" 2>&1)
+  out=$(cd "$1" && "$TLC_BIN" -workers auto -config "$3.cfg" "$2.tla" 2>&1)
   local got=pass
   if [ "${5:-}" = temporal ]; then
     grep -q "Temporal properties were violated" <<<"$out" && got=violation
