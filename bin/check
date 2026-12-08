@@ -49,7 +49,7 @@ check active_record/pool Pool before_9dbbff9            violation LockExcludes
 check active_record/pool Pool pinned_disconnect_deadlock violation NoLockCycle
 check active_record/pool Pool fibers_no_bias            violation GroupSignalledFirst
 check active_record/pool Pool fibers_abandoned          violation temporal
-check active_record/pool Pool discard_during_connect    violation DiscardedGivesNothing
+check active_record/pool Pool discard_during_connect    violation CheckoutReturnsLeased
 check active_record/pool Pool forced_maintenance        violation MaintainingCounts
 check active_record/pool Pool pinned_disconnect         violation GroupWaits
 check active_record/pool Pool pinned_disconnect_spins   violation CollectedBounded

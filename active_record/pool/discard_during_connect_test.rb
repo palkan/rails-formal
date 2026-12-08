@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Reproduces on the real pool the trace TLC finds for DiscardedGivesNothing
+# Reproduces on the real pool the trace TLC finds for CheckoutReturnsLeased
 # (discard_during_connect.cfg). Copy into activerecord/test/cases/ of a
 # rails/rails checkout and run:
 #

@@ -24,8 +24,8 @@
    connection: the group operation counts the pinned connection up front and
    takes the others from the queue, not through checkout.
    PinnedReloads says whether the pinned connection requires_reloading?, as
-   every SQLite connection does: clear_reloadable_connections then takes it
-   out of @connections.
+   every SQLite connection does: clear_reloadable_connections then calls
+   disconnect! on it, inside its lock, and takes it out of @connections.
    GroupByPinner assumes only the thread that pinned runs a group operation
    while a connection is pinned. Another thread's would steal the pinned
    connection from the pinner and keep owning it.
@@ -631,8 +631,8 @@ GWork(t) ==
             /\ lease' = [u \in Threads |-> None]                 \* @leases.clear
             /\ stale' = [u \in Threads |->
                            u \in Clients /\ u # t /\ pc[u] \notin {"idle", "holding", "dead"}]
-       ELSE /\ \E R \in SUBSET (IF PinnedReloads THEN conns ELSE conns \ {pinned}) :
-                 conns' = conns \ R                                \* requires_reloading?
+       ELSE /\ \E R \in SUBSET (conns \ {pinned}) :                \* requires_reloading?
+                 conns' = conns \ (R \cup (IF PinnedReloads THEN {pinned} ELSE {}))
             \* steal! clears the lease of another owner, checkin the caller's
             \* own, unless that is the pinned connection
             /\ lease' = [u \in Threads |->
@@ -693,14 +693,18 @@ PinLock(t) ==
 
 Unlock(t) == plock' = IF plock = t THEN None ELSE plock
 
-\* pin_connection! on a pool that is pinned: the depth goes up, and before
+\* pin_connection! on a pool that is pinned: the connection goes back into
+\* @connections when it is not there, the depth goes up, and before
 \* 9dbbff98885 the connection got a new lock, whoever was inside the old one
 NestedPin(t) ==
   /\ Free /\ Pinning /\ pinned # None /\ t = pinner /\ depth = 1
   /\ pc[t] \in {"idle", "holding"}
+  /\ conns' = conns \cup {pinned}
   /\ depth' = 2
   /\ plock' = IF KeepLock THEN plock ELSE None
-  /\ UNCHANGED <<base, ext, mon, discarded>>
+  /\ UNCHANGED <<owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, newly, err,
+                 ext, mon, discarded>>
 
 \* unpin_connection! runs inside the connection's lock
 UnpinA(t) ==
@@ -712,12 +716,15 @@ UnpinA(t) ==
        ELSE Unpin(t) /\ depth' = 0 /\ plock' = t
 
 \* A group operation takes the pinned connection's lock while it has the
-\* monitor: in checkout_for_exclusive_access, and in conn.disconnect!. Every
-\* other thread takes the lock first and the monitor second.
+\* monitor: in checkout_for_exclusive_access, and in conn.disconnect!, which
+\* disconnect calls on every connection and clear_reloadable_connections on
+\* those that require reloading. Every other thread takes the lock first and
+\* the monitor second.
 NeedsLock(t) ==
   /\ pinned # None
   /\ \/ pc[t] = "g_loop" /\ ~CountPinnedOnce /\ ~(collected = Cardinality(conns) /\ nowConnecting = 0)
-     \/ pc[t] = "g_work" /\ gop \in {"disconnect", "disconnect!"} /\ pinned \in conns
+     \/ /\ pc[t] = "g_work" /\ pinned \in conns
+        /\ gop \in {"disconnect", "disconnect!"} \/ PinnedReloads
 Blocked(t) == NeedsLock(t) /\ plock \notin {None, t}
 GBlock(t) ==
   /\ Free /\ IsGroup(t) /\ Blocked(t)
@@ -865,9 +872,12 @@ LockExcludes == Cardinality({t \in Clients : pc[t] \in {"pin_in", "unpin"}}) <= 
 \* such a wait never ends.
 NoLockCycle == mon = None
 
-\* discard! leaves the pool empty, and no checkout returns a connection after it.
+\* discard! leaves the pool empty.
 DiscardedIsEmpty == discarded => conns = {} /\ avail = {}
-DiscardedGivesNothing == discarded => \A t \in Clients : pc[t] # "store"
+\* The connection a checkout returns is leased to the calling thread, or is
+\* the pinned one.
+CheckoutReturnsLeased ==
+  \A t \in Clients : pc[t] = "store" => owner[loc[t]] = t \/ loc[t] = pinned
 
 \* The connection of a thread that ended is taken back. A temporal property,
 \* checked under ReaperSpec.
