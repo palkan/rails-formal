@@ -12,7 +12,7 @@ check() { # <dir> <module> <config> <pass|violation> [violated invariant or acti
   out=$(cd "$1" && "$TLC_BIN" -workers auto -config "$3.cfg" "$2.tla" 2>&1)
   local got=pass
   if [ "${5:-}" = temporal ]; then
-    grep -q "Temporal properties were violated" <<<"$out" && got=violation
+    grep -Eq "Temporal propert(y [^ ]+ was|ies were) violated" <<<"$out" && got=violation
   else
     grep -Eq "(Invariant|Action property) ${5:-.*} is violated" <<<"$out" && got=violation
   fi

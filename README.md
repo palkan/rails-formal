@@ -20,6 +20,8 @@ TLC_BIN=manyan bin/check
 
 `bin/check` runs every configuration and compares the outcome (pass, or the property that is violated) with the expected one. It takes about twelve minutes on 12 cores, nine of them the temporal properties of `checkout_ends` and `fix_checkout_ends`. `bin/trace <dir> <module> <config>` prints the trace of one configuration, each state as its difference from the one before.
 
+With manyan, `bin/check` takes about two and a half minutes. TLC stays the reference: confirm a finding with it before it counts.
+
 ## Models
 
 ### `active_record/pinned_lease`
