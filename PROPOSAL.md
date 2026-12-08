@@ -7,21 +7,25 @@
 ## What was found
 
 - **Three fixed bugs, replayed.** With the fix switched off, TLC finds each one in under a second, in 8 to 11 steps, as the scenario its pull request describes: [#60182](https://github.com/rails/rails/pull/60182) (a borrowed pinned connection kept after a unit of work), [4992df6324f](https://github.com/rails/rails/commit/4992df6324f) (a lease lost across a disconnect) and [fb134455f47](https://github.com/rails/rails/commit/fb134455f47) (a reaped connection whose reset fails). With the fix, the model passes.
-- **Three windows on current main**, each reproduced by a Ruby test on the real pool:
+- **Six windows on current main**, each reproduced by a Ruby test on the real pool:
   - A unit of work in flight when a test unpins its connection keeps a lease on a connection another thread can check out. A streaming response in a system test reaches it.
   - A checkout that races a `disconnect` can wait for its whole timeout and raise, on an empty pool with room for a connection.
   - The same after a `flush` takes the connection a waiting thread was signalled for.
-- **What holds.** On three threads, the reaper and two connections, across all 115,420 reachable states: no connection is leased to two threads, none is lost, the pool never exceeds its size, every checkout ends with a connection or a timeout, and the reaper and `disconnect` never take a connection in use.
+  - A `disconnect!` while maintenance works on a connection leaves `@maintaining` too high for the life of the pool. A checkout then waits for its timeout on an empty pool instead of connecting.
+  - With a pinned connection, as in transactional tests, `disconnect` counts that connection once for every connection of the pool, and disconnects one another thread is using.
+  - The same `disconnect` never returns when another thread is connecting at that moment.
+- **What holds.** On three threads, the reaper and two connections, across all 116,757 reachable states: no connection is leased to two threads, none is lost, the pool never exceeds its size, every checkout ends with a connection or a timeout, and the reaper and `disconnect` never take a connection in use. The same holds with a thread doing the reaper's maintenance work (1,514,294 states), and with a pinned connection as long as no `disconnect` runs while it is pinned.
+- **A proposed fix, checked as a design.** The model with the [fix for the two wait windows](https://github.com/rails/rails/compare/main...rails-bot:rails:pool-stranded-waiters) passes, with and without maintenance.
 
 ## What it costs
 
-- **Size:** two models, 530 lines of TLA+, 12 configurations. `bin/check` runs them in about four minutes on 12 cores.
+- **Size:** two models, 790 lines of TLA+, 23 configurations. `bin/check` runs them in about ten minutes on 12 cores, nine of them for two liveness checks.
 - **Tools:** TLC is one jar and needs Java; nothing is added to the Gemfile.
 - **Skill:** reading a model takes an afternoon to learn, writing one a few days. A model is a second description of the design and can drift from the code. Three things limit that:
   - each model maps its actions to Ruby methods;
   - a finding counts only once a Ruby test reproduces it;
   - a stress test checks the model's invariants on the real pool.
-- **Limits:** a passing model says the design is sound for a small configuration under the model's assumptions, not that the Ruby code is. Maintenance work, pinning together with the queue, and fibers are not modelled.
+- **Limits:** a passing model says the design is sound for a small configuration under the model's assumptions, not that the Ruby code is. `discard!`, nested pins and fibers are not modelled.
 
 ## How it would live in rails/rails
 
@@ -34,4 +38,4 @@
 
 1. Is the pool worth a second description, given the bugs above?
 2. If yes: in `tools/formal/` with an advisory job, or kept in a separate repository and run by hand before pool changes?
-3. Should the two wait windows on main be fixed, and the system test teardown made to wait for streaming responses?
+3. Which of the windows on main are worth a fix? One for the two wait windows is drafted.

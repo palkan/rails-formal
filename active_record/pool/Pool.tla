@@ -1,7 +1,7 @@
 -------------------------------- MODULE Pool --------------------------------
 (* Checkout, checkin, the reaper and the group operations of
    ActiveRecord::ConnectionAdapters::ConnectionPool, as of rails/rails
-   ab3fa78e931. One step of the model is one critical section of the pool's
+   5a40ffd1034. One step of the model is one critical section of the pool's
    monitor (`synchronize`); what Ruby does between two critical sections is
    where other threads' steps interleave. README.md maps actions to methods.
 
@@ -13,13 +13,23 @@
    connection and the start of the wait share one critical section, and
    FlushTopUp has `flush` make a connection for each waiting thread, up to
    the number of connections it took, as `#remove` does.
+   SyncMaint has the reaper thread do the maintenance work itself, as it does
+   without an async executor; Workers are the executor's threads otherwise.
+   MinConns is min_connections, for prepopulate and flush.
+   Pinning lets a thread pin its connection (pin_connection!); Quiesce
+   assumes no other thread borrows the pinned connection when it is unpinned,
+   and GroupWhilePinned allows disconnect and clear_reloadable_connections
+   while a connection is pinned.
+   Forced adds disconnect! and clear_reloadable_connections!, which go on
+   when they cannot get every connection. Threads then hold connections the
+   pool took back, by design, so only MaintainingCounts is checked with it.
    IdleTimeoutZero lets `flush` take a connection the moment it is idle
    (`flush!`, `flush(0)`); otherwise it only runs while no client is in the
    middle of a checkout, since idle_timeout is far longer than a checkout. *)
 EXTENDS Naturals, FiniteSets, TLC
-CONSTANTS Clients, Reaper, Conns, None, Max, MaxDead,
+CONSTANTS Clients, Reaper, Workers, Conns, None, Max, MaxDead, MinConns,
           FixLease, FixReap, ConnectMayFail, IdleTimeoutZero, AtomicWait,
-          FlushTopUp
+          FlushTopUp, SyncMaint, Pinning, Quiesce, GroupWhilePinned, Forced
 VARIABLES conns,          \* @connections
           owner,          \* AbstractAdapter#owner, None when not in use
           avail,          \* @available, the queue's elements
@@ -34,13 +44,21 @@ VARIABLES conns,          \* @connections
           nowConnecting,  \* @now_connecting
           blocking,       \* @threads_blocking_new_connections
           reaperLock,     \* the thread holding @reaper_lock
-          gop,            \* the group operation that thread runs, or "flush"
+          gop,            \* the group operation that thread runs, or the reaper's stage
           newly,          \* newly_checked_out of that operation
-          err             \* an ActiveRecordError raised by lease, expire or steal!
+          err,            \* an error raised by lease, expire, steal! or checkout
+          maintaining,    \* @maintaining
+          visited,        \* connections_visited of a thread inside sequential_maintenance
+          pinned,         \* @pinned_connection
+          pinner,         \* the thread that pinned it
+          collected       \* collected_conns.size of the group operation
+ext == <<maintaining, visited, pinned, pinner, collected>>
 vars == <<conns, owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
-          nowConnecting, blocking, reaperLock, gop, newly, err>>
+          nowConnecting, blocking, reaperLock, gop, newly, err,
+          maintaining, visited, pinned, pinner, collected>>
 
-Threads == Clients \cup {Reaper}
+Threads == Clients \cup {Reaper} \cup Workers
+MaintOn == SyncMaint \/ Workers # {}
 Min(a, b) == IF a < b THEN a ELSE b
 Sym == Permutations(Clients) \cup Permutations(Conns)
 
@@ -56,12 +74,15 @@ Init == /\ conns = {} /\ avail = {}
         /\ alive = [t \in Threads |-> TRUE]
         /\ nowConnecting = 0 /\ blocking = 0
         /\ reaperLock = None /\ gop = "none" /\ newly = {} /\ err = ""
+        /\ maintaining = 0 /\ visited = [t \in Threads |-> {}]
+        /\ pinned = None /\ pinner = None /\ collected = 0
 
 \* --- the queue (connection_pool/queue.rb) ---
 Waiters == {t \in Threads : pc[t] \in {"waiting", "woken", "expired"}}
 NumWaiting == Cardinality(Waiters)                    \* @num_waiting
 CanPoll == Cardinality(avail) > NumWaiting            \* can_remove_no_wait?
 IsGroup(t) == reaperLock = t /\ t # Reaper
+ForcedOp == gop \in {"disconnect!", "clear!"}
 
 \* @cond.signal: wakes one thread in @cond.wait, the group operation's thread
 \* first (BiasableQueue). The result is the set of possible new `pc`s.
@@ -75,13 +96,13 @@ SignalN(p, n) == IF n = 0 THEN {p} ELSE UNION {SignalN(q, n - 1) : q \in SignalO
 
 CanConnect == blocking = 0 /\ Cardinality(conns) + nowConnecting < Max
 DeadOwned == {c \in conns : owner[c] # None /\ ~alive[owner[c]]}
-\* steal! takes the connection out of the previous owner's Lease
-Unlease(S) == [u \in Threads |-> IF lease[u] \in S THEN None ELSE lease[u]]
+\* steal! takes the connection out of its owner's Lease, and only that one
+Unlease(S) == [u \in Threads |-> IF lease[u] \in S /\ owner[lease[u]] = u THEN None ELSE lease[u]]
 
 \* --- a client: lease_connection / with_connection, then release_connection ---
 StartLease(t) ==                                      \* lease = connection_lease
   /\ pc[t] = "idle"
-  /\ pc' = [pc EXCEPT ![t] = "poll1"]
+  /\ pc' = [pc EXCEPT ![t] = IF pinned # None THEN "pin_co" ELSE "poll1"]  \* unless @pinned_connection
   /\ stale' = [stale EXCEPT ![t] = FALSE]
   /\ UNCHANGED <<conns, owner, avail, lease, loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, newly, err>>
@@ -95,9 +116,27 @@ Poll(t) ==
               /\ owner' = [owner EXCEPT ![c] = t]
               /\ loc' = [loc EXCEPT ![t] = c]
               /\ pc' = [pc EXCEPT ![t] = "store"]
-       ELSE /\ pc' = [pc EXCEPT ![t] = CASE pc[t] = "poll1" -> "new1"
-                                         [] pc[t] = "poll2" -> "new2"
+       ELSE /\ pc' = [pc EXCEPT ![t] = CASE pc[t] = "poll1" -> IF MaintOn THEN "bg1" ELSE "new1"
+                                         [] pc[t] = "poll2" -> IF MaintOn THEN "bg2" ELSE "new2"
                                          [] pc[t] = "wait"  -> "waiting"]
+            /\ UNCHANGED <<avail, owner, loc>>
+  /\ UNCHANGED <<conns, lease, stale, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, newly, err>>
+
+\* try_to_queue_for_background_connection: wait for a connection that is
+\* under maintenance instead of making one
+Bg(t) ==
+  /\ pc[t] \in {"bg1", "bg2"}
+  /\ IF maintaining > NumWaiting
+       THEN IF CanPoll
+              THEN \E c \in avail :
+                     /\ avail' = avail \ {c}
+                     /\ owner' = [owner EXCEPT ![c] = t]
+                     /\ loc' = [loc EXCEPT ![t] = c]
+                     /\ pc' = [pc EXCEPT ![t] = "store"]
+              ELSE /\ pc' = [pc EXCEPT ![t] = "waiting"]
+                   /\ UNCHANGED <<avail, owner, loc>>
+       ELSE /\ pc' = [pc EXCEPT ![t] = IF pc[t] = "bg1" THEN "new1" ELSE "new2"]
             /\ UNCHANGED <<avail, owner, loc>>
   /\ UNCHANGED <<conns, lease, stale, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, newly, err>>
@@ -161,7 +200,11 @@ Release(t) ==
 \* ... then checkin: conn.expire and @available.add
 Checkin(t) ==
   /\ pc[t] = "checkin"
-  /\ IF owner[loc[t]] = t
+  /\ IF loc[t] = pinned                               \* return if @pinned_connection.equal?(conn)
+       THEN /\ loc' = [loc EXCEPT ![t] = None]
+            /\ pc' = [pc EXCEPT ![t] = "idle"]
+            /\ UNCHANGED <<owner, avail, err>>
+       ELSE IF owner[loc[t]] = t
        THEN /\ owner' = [owner EXCEPT ![loc[t]] = None]
             /\ avail' = avail \cup {loc[t]}
             /\ loc' = [loc EXCEPT ![t] = None]
@@ -174,6 +217,7 @@ Checkin(t) ==
 \* the thread ends without returning its connection
 Die(t) ==
   /\ pc[t] = "holding"
+  /\ ~(pinned # None /\ t = pinner)
   /\ Cardinality({u \in Threads : ~alive[u]}) < MaxDead
   /\ alive' = [alive EXCEPT ![t] = FALSE]
   /\ pc' = [pc EXCEPT ![t] = "dead"]
@@ -198,17 +242,21 @@ Wake(t) ==
               /\ owner' = [owner EXCEPT ![c] = t]
               /\ IF IsGroup(t)
                    THEN /\ newly' = newly \cup {c}
+                        /\ collected' = collected + 1
                         /\ pc' = [pc EXCEPT ![t] = "g_loop"]
                         /\ UNCHANGED loc
                    ELSE /\ loc' = [loc EXCEPT ![t] = c]
                         /\ pc' = [pc EXCEPT ![t] = "store"]
-                        /\ UNCHANGED newly
+                        /\ UNCHANGED <<newly, collected>>
+       \* a forced group operation gives up and goes on with what it has
        ELSE /\ pc' = [pc EXCEPT ![t] =
                         IF pc[t] = "woken" THEN "waiting"
-                        ELSE IF IsGroup(t) THEN "g_fail" ELSE "idle"]
-            /\ UNCHANGED <<avail, owner, loc, newly>>
+                        ELSE IF IsGroup(t) THEN (IF ForcedOp THEN "g_work" ELSE "g_fail")
+                        ELSE "idle"]
+            /\ UNCHANGED <<avail, owner, loc, newly, collected>>
   /\ UNCHANGED <<conns, lease, stale, tmp, reapSet, bulk, alive,
-                 nowConnecting, blocking, reaperLock, gop, err>>
+                 nowConnecting, blocking, reaperLock, gop, err,
+                 maintaining, visited, pinned, pinner>>
 
 \* --- reap, from acquire_connection or from the reaper thread ---
 Reap(t) ==                                            \* steal! from dead owners
@@ -226,19 +274,23 @@ Reaping(t) ==
        THEN /\ pc' = [pc EXCEPT ![t] = IF t = Reaper THEN "flush" ELSE "poll2"]
             /\ UNCHANGED <<conns, owner, avail, reapSet, bulk, reaperLock>>
        ELSE \E c \in reapSet[t] :
-              \/ /\ owner' = [owner EXCEPT ![c] = None]       \* reset!, checkin
-                 /\ avail' = avail \cup {c}
+              \/ /\ owner[c] = t                              \* reset!, checkin
                  /\ reapSet' = [reapSet EXCEPT ![t] = @ \ {c}]
-                 /\ pc' \in SignalOne(pc)
+                 /\ IF c = pinned
+                      THEN UNCHANGED <<owner, avail, pc>>
+                      ELSE /\ owner' = [owner EXCEPT ![c] = None]
+                           /\ avail' = avail \cup {c}
+                           /\ pc' \in SignalOne(pc)
                  /\ UNCHANGED <<conns, bulk, reaperLock>>
               \/ /\ conns' = conns \ {c}                      \* remove
-                 /\ owner' = [owner EXCEPT ![c] = None]
+                 /\ owner' = [owner EXCEPT ![c] = IF @ = t THEN None ELSE @]
                  /\ reapSet' = [reapSet EXCEPT ![t] = @ \ {c}]
                  /\ IF NumWaiting > 0                         \* needs_new_connection
                       THEN /\ bulk' = [bulk EXCEPT ![t] = 1]
                            /\ pc' = [pc EXCEPT ![t] = "mk_reserve"]
                       ELSE UNCHANGED <<bulk, pc>>
-                 /\ UNCHANGED <<avail, reaperLock>>
+                 /\ avail' = avail \ {c}
+                 /\ UNCHANGED reaperLock
               \/ /\ ~FixReap                                  \* reset! raises out of reap
                  /\ reapSet' = [reapSet EXCEPT ![t] = {}]
                  /\ pc' = [pc EXCEPT ![t] = "idle"]
@@ -246,10 +298,15 @@ Reaping(t) ==
                  /\ UNCHANGED <<conns, owner, avail, bulk>>
   /\ UNCHANGED <<lease, stale, loc, tmp, alive, nowConnecting, blocking, gop, newly, err>>
 
+\* the reaper's next stage: prepopulate, then the maintenance work
+AfterPrepopulate == IF SyncMaint THEN "m_pick" ELSE "r_unlock"
+AfterFlush == IF MinConns > 0 THEN "pp" ELSE AfterPrepopulate
+
 \* --- bulk_make_new_connections: try_to_checkout_new_connection, checkin ---
 MkNext(t, p, n) == [p EXCEPT ![t] = IF n > 0 THEN "mk_reserve"
                                    ELSE IF IsGroup(t) THEN "g_unlock"
-                                   ELSE IF t = Reaper /\ gop = "flush" THEN "r_unlock"
+                                   ELSE IF t = Reaper /\ gop = "flush" THEN AfterFlush
+                                   ELSE IF t = Reaper /\ gop = "prepopulate" THEN "pp_loop"
                                    ELSE "reaping"]
 MkReserve(t) ==
   /\ pc[t] = "mk_reserve"
@@ -281,11 +338,14 @@ MkConnect(t) ==
 
 MkCheckin(t) ==
   /\ pc[t] = "mk_checkin"
-  /\ owner' = [owner EXCEPT ![tmp[t]] = None]
-  /\ avail' = avail \cup {tmp[t]}
   /\ tmp' = [tmp EXCEPT ![t] = None]
   /\ bulk' = [bulk EXCEPT ![t] = @ - 1]
-  /\ pc' \in SignalOne(MkNext(t, pc, bulk[t] - 1))
+  /\ IF owner[tmp[t]] = t
+       THEN /\ owner' = [owner EXCEPT ![tmp[t]] = None]
+            /\ avail' = avail \cup {tmp[t]}
+            /\ pc' \in SignalOne(MkNext(t, pc, bulk[t] - 1))
+       ELSE /\ pc' = MkNext(t, pc, bulk[t] - 1)         \* stolen: expire raises, reported
+            /\ UNCHANGED <<owner, avail>>
   /\ UNCHANGED <<conns, lease, stale, loc, reapSet, alive,
                  nowConnecting, blocking, reaperLock, gop, newly, err>>
 
@@ -305,6 +365,8 @@ Flush ==
   /\ \E F \in SUBSET {c \in conns : owner[c] = None} :
        LET need == IF FlushTopUp THEN Min(Cardinality(F), NumWaiting) ELSE 0
        IN /\ F # {} => IdleTimeoutZero \/ ClientsQuiet
+          \* idles_to_retain, unless everything is flushed
+          /\ ~IdleTimeoutZero => Cardinality(conns \ F) >= Min(MinConns, Cardinality(conns))
           /\ conns' = conns \ F
           /\ avail' = avail \ F
           /\ IF need > 0
@@ -312,9 +374,12 @@ Flush ==
                     /\ gop' = "flush"
                     /\ pc' = [pc EXCEPT ![Reaper] = "mk_reserve"]
                     /\ UNCHANGED reaperLock
-               ELSE /\ reaperLock' = None
+               ELSE IF AfterFlush = "r_unlock"
+               THEN /\ reaperLock' = None
                     /\ pc' = [pc EXCEPT ![Reaper] = "idle"]
                     /\ UNCHANGED <<bulk, gop>>
+               ELSE /\ pc' = [pc EXCEPT ![Reaper] = AfterFlush]
+                    /\ UNCHANGED <<bulk, gop, reaperLock>>
   /\ UNCHANGED <<owner, lease, stale, loc, tmp, reapSet, alive,
                  nowConnecting, blocking, newly, err>>
 
@@ -325,10 +390,127 @@ RUnlock ==
   /\ UNCHANGED <<conns, owner, avail, lease, stale, loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, newly, err>>
 
-\* --- disconnect and clear_reloadable_connections (the raising variants) ---
+\* prepopulate: while new_conn = try_to_checkout_new_connection { @connections.size < @min_connections }
+Prepopulate ==
+  /\ pc[Reaper] \in {"pp", "pp_loop"}
+  /\ \/ /\ pc[Reaper] = "pp"                          \* return unless @activated
+        /\ pc' = [pc EXCEPT ![Reaper] = AfterPrepopulate]
+        /\ UNCHANGED <<nowConnecting, bulk, gop>>
+     \/ IF CanConnect /\ Cardinality(conns) < MinConns
+          THEN /\ nowConnecting' = nowConnecting + 1
+               /\ bulk' = [bulk EXCEPT ![Reaper] = 1]
+               /\ gop' = "prepopulate"
+               /\ pc' = [pc EXCEPT ![Reaper] = "mk_connect"]
+          ELSE /\ pc' = [pc EXCEPT ![Reaper] = AfterPrepopulate]
+               /\ UNCHANGED <<nowConnecting, bulk, gop>>
+  /\ UNCHANGED <<conns, owner, avail, lease, stale, loc, tmp, reapSet, alive,
+                 blocking, reaperLock, newly, err>>
+
+\* --- sequential_maintenance: retire_old_connections, keep_alive, preconnect ---
+\* They differ in the idle connection they pick and in what they do to it
+\* outside the monitor, so they are one pass here. The reaper thread runs it
+\* under the reaper lock (SyncMaint), an executor thread without it.
+WStart(w) ==                                          \* @async_executor.post(&perform_work)
+  /\ pc[w] = "idle"
+  /\ pc' = [pc EXCEPT ![w] = "m_pick"]
+  /\ UNCHANGED <<conns, owner, avail, lease, stale, loc, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, newly, err>>
+
+\* perform_work picks a connection: checkout_for_maintenance
+MPick(m) ==
+  /\ pc[m] = "m_pick"
+  /\ \/ \E c \in {d \in conns : owner[d] = None} \ visited[m] :
+          /\ owner' = [owner EXCEPT ![c] = m]
+          /\ avail' = avail \ {c}
+          /\ tmp' = [tmp EXCEPT ![m] = c]
+          /\ maintaining' = maintaining + 1
+          /\ visited' = [visited EXCEPT ![m] = @ \cup {c}]
+          /\ pc' = [pc EXCEPT ![m] = "m_work"]
+     \/ /\ visited' = [visited EXCEPT ![m] = {}]       \* no candidate is left
+        /\ pc' = [pc EXCEPT ![m] = IF m = Reaper THEN "r_unlock" ELSE "idle"]
+        /\ UNCHANGED <<owner, avail, tmp, maintaining>>
+  /\ UNCHANGED <<conns, lease, stale, loc, reapSet, bulk, alive, nowConnecting,
+                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected>>
+
+\* return_from_maintenance: conn.expire(false), @available.add_back, @maintaining -= 1.
+\* expire raises when the connection was stolen, before the count goes down.
+MReturn(m) ==
+  /\ pc[m] = "m_work"
+  /\ tmp' = [tmp EXCEPT ![m] = None]
+  /\ IF owner[tmp[m]] = m
+       THEN /\ owner' = [owner EXCEPT ![tmp[m]] = None]
+            /\ avail' = avail \cup {tmp[m]}
+            /\ maintaining' = maintaining - 1
+            /\ pc' \in SignalOne([pc EXCEPT ![m] = "m_pick"])
+            /\ UNCHANGED visited
+       ELSE /\ pc' = [pc EXCEPT ![m] = IF m = Reaper THEN "r_unlock" ELSE "idle"]
+            /\ visited' = [visited EXCEPT ![m] = {}]
+            /\ UNCHANGED <<owner, avail, maintaining>>
+  /\ UNCHANGED <<conns, lease, stale, loc, reapSet, bulk, alive, nowConnecting,
+                 blocking, reaperLock, gop, newly, err, pinned, pinner, collected>>
+
+\* --- pin_connection! and unpin_connection!, as transactional tests use them ---
+\* The thread pins the connection it leases. Nested pins are not modelled.
+Pin(t) ==
+  /\ Pinning /\ pinned = None
+  /\ pc[t] = "holding" /\ lease[t] = loc[t] /\ owner[loc[t]] = t
+  /\ GroupWhilePinned \/ reaperLock \in {None, Reaper}
+  /\ pinned' = loc[t] /\ pinner' = t
+  /\ UNCHANGED <<conns, owner, avail, lease, stale, pc, loc, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, newly, err,
+                 maintaining, visited, collected>>
+
+\* checkout with a pinned connection: @pinned_connection.lock.synchronize {
+\* synchronize { ... } }. When the connection was unpinned while the thread
+\* waited for its lock, it goes on to acquire_connection.
+PinEnter(t) ==
+  /\ pc[t] = "pin_co"
+  /\ IF pinned # None
+       THEN /\ conns' = conns \cup {pinned}
+            /\ loc' = [loc EXCEPT ![t] = pinned]
+            /\ pc' = [pc EXCEPT ![t] = "store"]
+            /\ UNCHANGED err
+       ELSE /\ pc' = [pc EXCEPT ![t] = "poll1"]
+            /\ UNCHANGED <<conns, loc, err>>
+  /\ UNCHANGED <<owner, avail, lease, stale, tmp, reapSet, bulk, alive,
+                 nowConnecting, blocking, reaperLock, gop, newly>>
+
+Borrowing(u) == \/ pc[u] = "pin_co"
+                \/ lease[u] = pinned
+                \/ pc[u] \in {"store", "holding", "checkin"} /\ loc[u] = pinned
+
+\* unpin_connection!, outside the monitor: @pinned_connection = nil, steal!
+Unpin(t) ==
+  /\ pinned # None /\ t = pinner /\ pc[t] \in {"idle", "holding"}
+  /\ Quiesce => \A u \in Clients \ {t} : ~Borrowing(u)
+  /\ owner' = [owner EXCEPT ![pinned] = t]
+  /\ lease' = [u \in Threads |-> IF u # t /\ lease[u] = pinned /\ owner[pinned] = u
+                                   THEN None ELSE lease[u]]
+  /\ tmp' = [tmp EXCEPT ![t] = pinned]
+  /\ pinned' = None
+  /\ pc' = [pc EXCEPT ![t] = "unpin"]
+  /\ UNCHANGED <<conns, avail, stale, loc, reapSet, bulk, alive, nowConnecting,
+                 blocking, reaperLock, gop, newly, err,
+                 maintaining, visited, pinner, collected>>
+
+\* ... then its checkin(connection)
+Unpinned(t) ==
+  /\ pc[t] = "unpin"
+  /\ owner' = [owner EXCEPT ![tmp[t]] = None]
+  /\ avail' = avail \cup {tmp[t]}
+  /\ lease' = [lease EXCEPT ![t] = IF @ = tmp[t] THEN None ELSE @]
+  /\ loc' = [loc EXCEPT ![t] = None]
+  /\ tmp' = [tmp EXCEPT ![t] = None]
+  /\ pc' \in SignalOne([pc EXCEPT ![t] = "idle"])
+  /\ UNCHANGED <<conns, stale, reapSet, bulk, alive, nowConnecting,
+                 blocking, reaperLock, gop, newly, err>>
+
+\* --- disconnect and clear_reloadable_connections, and their forced variants ---
 \* @reaper_lock.synchronize { with_new_connections_blocked { ... } }
 GStart(t, op) ==
   /\ pc[t] \in {"idle", "holding"} /\ reaperLock = None
+  /\ op \in {"disconnect!", "clear!"} => Forced
+  /\ pinned # None => GroupWhilePinned
   /\ reaperLock' = t /\ gop' = op /\ newly' = {}
   /\ blocking' = blocking + 1
   /\ pc' = [pc EXCEPT ![t] = "g_reap"]
@@ -340,29 +522,47 @@ GStart(t, op) ==
 ReapInline(t, next) ==
   \E K \in SUBSET DeadOwned :
     /\ conns' = conns \ (DeadOwned \ K)
-    /\ owner' = [c \in Conns |-> IF c \in DeadOwned THEN None ELSE owner[c]]
-    /\ avail' = avail \cup K
+    \* the checkin of the pinned connection does nothing: the reaping thread keeps it
+    /\ owner' = [c \in Conns |-> IF c \in DeadOwned
+                                   THEN (IF c = pinned /\ c \in K THEN t ELSE None)
+                                   ELSE owner[c]]
+    /\ avail' = avail \cup (K \ {pinned})
     /\ lease' = Unlease(DeadOwned)
-    /\ pc' \in SignalN([pc EXCEPT ![t] = next], Cardinality(K))
+    /\ pc' \in SignalN([pc EXCEPT ![t] = next], Cardinality(K \ {pinned}))
 
-GReap(t) ==                                           \* attempt_to_checkout_all_existing_connections
+\* attempt_to_checkout_all_existing_connections: reap, then collected_conns
+\* starts with the connections the thread owns
+GReap(t) ==
   /\ pc[t] = "g_reap"
   /\ ReapInline(t, "g_loop")
+  /\ collected' = Cardinality({c \in conns' : owner'[c] = t})
   /\ UNCHANGED <<stale, loc, tmp, reapSet, bulk, alive,
-                 nowConnecting, blocking, reaperLock, gop, newly, err>>
+                 nowConnecting, blocking, reaperLock, gop, newly, err,
+                 maintaining, visited, pinned, pinner>>
 
-\* one round of its loop: done, or checkout_for_exclusive_access
+\* one round of its loop: done when it collected as many connections as the
+\* pool has, or checkout_for_exclusive_access. With a pinned connection every
+\* checkout returns that one, and each counts.
 GLoop(t) ==
   /\ pc[t] = "g_loop"
-  /\ IF (\A c \in conns : owner[c] = t) /\ nowConnecting = 0
+  /\ IF collected = Cardinality(conns) /\ nowConnecting = 0
        THEN /\ pc' = [pc EXCEPT ![t] = "g_work"]
-            /\ UNCHANGED <<conns, owner, avail, lease, newly>>
+            /\ UNCHANGED <<conns, owner, avail, lease, newly, collected>>
+       ELSE IF pinned # None
+         THEN /\ conns' = conns \cup {pinned}
+              /\ collected' = Min(collected + 1, Max + 1)   \* past Max it never ends
+              /\ UNCHANGED <<owner, avail, lease, newly, pc>>
        ELSE IF CanPoll
          THEN \E c \in avail :
                 /\ avail' = avail \ {c}
                 /\ owner' = [owner EXCEPT ![c] = t]
                 /\ newly' = newly \cup {c}
+                /\ collected' = collected + 1
                 /\ UNCHANGED <<conns, lease, pc>>
+       \* try_to_queue_for_background_connection waits, before any reap
+       ELSE IF MaintOn /\ maintaining > NumWaiting
+         THEN /\ pc' = [pc EXCEPT ![t] = "waiting"]
+              /\ UNCHANGED <<conns, owner, avail, lease, newly, collected>>
          \* acquire_connection goes on under the monitor: reap, poll again,
          \* and wait when that gave nothing
          ELSE \E K \in SUBSET DeadOwned :
@@ -375,27 +575,34 @@ GLoop(t) ==
                                /\ avail' = av \ {c}
                                /\ owner' = [freed EXCEPT ![c] = t]
                                /\ newly' = newly \cup {c}
+                               /\ collected' = collected + 1
                                /\ pc' \in SignalN(pc, Cardinality(K))
                         ELSE /\ avail' = av
                              /\ owner' = freed
                              /\ pc' \in {[q EXCEPT ![t] = "waiting"] : q \in SignalN(pc, Cardinality(K))}
-                             /\ UNCHANGED newly
+                             /\ UNCHANGED <<newly, collected>>
   /\ UNCHANGED <<stale, loc, tmp, reapSet, bulk, alive,
-                 nowConnecting, blocking, reaperLock, gop, err>>
+                 nowConnecting, blocking, reaperLock, gop, err,
+                 maintaining, visited, pinned, pinner>>
 
-\* the block: every connection is checked in, then dropped
+\* the block: every connection in use is stolen and checked in, then dropped.
+\* Checking in the pinned connection does nothing: the thread keeps it.
 GWork(t) ==
   /\ pc[t] = "g_work"
-  /\ owner' = [c \in Conns |-> None]
+  /\ owner' = [c \in Conns |-> IF c \in conns /\ c = pinned THEN t
+                                 ELSE IF c \in conns THEN None ELSE owner[c]]
   /\ avail' = {}
-  /\ pc' \in SignalN([pc EXCEPT ![t] = "g_ensure"], Cardinality(conns))
-  /\ IF gop = "disconnect"
-       THEN /\ conns' = {}
+  /\ pc' \in SignalN([pc EXCEPT ![t] = "g_ensure"],
+                      Cardinality({c \in conns : owner[c] # None} \ {pinned}))
+  /\ IF gop \in {"disconnect", "disconnect!"}
+       THEN /\ conns' = IF pinned # None THEN {pinned} ELSE {}
             /\ lease' = [u \in Threads |-> None]                 \* @leases.clear
             /\ stale' = [u \in Threads |->
                            u \in Clients /\ u # t /\ pc[u] \notin {"idle", "holding", "dead"}]
        ELSE /\ \E R \in SUBSET conns : conns' = conns \ R         \* requires_reloading?
-            /\ lease' = [lease EXCEPT ![t] = None]
+            /\ lease' = [u \in Threads |->
+                           IF lease[u] \in conns /\ (owner[lease[u]] = u \/ u = t)
+                             THEN None ELSE lease[u]]
             /\ UNCHANGED stale
   /\ UNCHANGED <<loc, tmp, reapSet, bulk, alive,
                  nowConnecting, blocking, reaperLock, gop, newly, err>>
@@ -431,46 +638,60 @@ GUnlock(t) ==
   /\ reaperLock' = None /\ gop' = "none" /\ newly' = {}
   /\ pc' = [pc EXCEPT ![t] = IF lease[t] = None THEN "idle" ELSE "holding"]
   /\ loc' = [loc EXCEPT ![t] = lease[t]]
+  /\ collected' = 0
   /\ UNCHANGED <<conns, owner, avail, lease, stale, tmp, reapSet, bulk, alive,
-                 nowConnecting, blocking, err>>
+                 nowConnecting, blocking, err, maintaining, visited, pinned, pinner>>
 
-Next ==
+\* the actions that leave maintaining, visited, pinned, pinner and collected alone
+Plain ==
   \/ \E t \in Clients :
-       \/ StartLease(t) \/ Poll(t) \/ TryNew(t) \/ Connect(t) \/ Store(t)
-       \/ Release(t) \/ Checkin(t) \/ Die(t) \/ Expire(t) \/ Wake(t)
-       \/ GStart(t, "disconnect") \/ GStart(t, "clear")
-       \/ GReap(t) \/ GLoop(t) \/ GWork(t) \/ GFail(t) \/ GEnsure(t) \/ GUnlock(t)
+       \/ StartLease(t) \/ Poll(t) \/ Bg(t) \/ TryNew(t) \/ Connect(t) \/ Store(t)
+       \/ Release(t) \/ Checkin(t) \/ Die(t) \/ Expire(t)
+       \/ PinEnter(t) \/ Unpinned(t)
+       \/ \E op \in {"disconnect", "clear", "disconnect!", "clear!"} : GStart(t, op)
+       \/ GWork(t) \/ GFail(t) \/ GEnsure(t)
   \/ \E t \in Threads : Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
-  \/ RStart \/ Flush \/ RUnlock
+  \/ \E w \in Workers : WStart(w)
+  \/ RStart \/ Flush \/ Prepopulate \/ RUnlock
+Next ==
+  \/ Plain /\ UNCHANGED ext
+  \/ \E t \in Clients : Wake(t) \/ Pin(t) \/ Unpin(t) \/ GReap(t) \/ GLoop(t) \/ GUnlock(t)
+  \/ \E m \in Workers \cup {Reaper} : MPick(m) \/ MReturn(m)
 Spec == Init /\ [][Next]_vars
 
 \* A thread that can take a step of its checkout takes it, and the clock runs:
 \* a thread that keeps going back to wait reaches its timeout.
-Checkout(t) == \/ Poll(t) \/ TryNew(t) \/ Connect(t) \/ Store(t) \/ Wake(t)
-               \/ Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
-FairSpec == Spec /\ \A t \in Clients : WF_vars(Checkout(t)) /\ SF_vars(Expire(t))
+Checkout(t) == \/ Wake(t)
+               \/ /\ \/ Poll(t) \/ Bg(t) \/ TryNew(t) \/ Connect(t) \/ Store(t) \/ PinEnter(t)
+                     \/ Reap(t) \/ Reaping(t) \/ MkReserve(t) \/ MkConnect(t) \/ MkCheckin(t)
+                  /\ UNCHANGED ext
+FairSpec == Spec /\ \A t \in Clients : WF_vars(Checkout(t)) /\ SF_vars(Expire(t) /\ UNCHANGED ext)
 
 \* --- invariants ---
 Holding(t) == pc[t] = "holding"
 
-\* No connection is leased to two threads.
-ExclusiveLease == \A t, u \in Clients : Holding(t) /\ Holding(u) /\ t # u => loc[t] # loc[u]
+\* No connection is leased to two threads, but the pinned one, which is shared.
+ExclusiveLease == \A t, u \in Clients :
+                    Holding(t) /\ Holding(u) /\ t # u => loc[t] # loc[u] \/ loc[t] = pinned
 
 \* The reaper and the group operations never take a connection in use: a
 \* thread that holds a connection owns it, and the connection is in the pool.
-HolderOwns == \A t \in Clients : Holding(t) => loc[t] \in conns /\ owner[loc[t]] = t
+\* The pinned connection is shared, and clear_reloadable_connections may take
+\* it out of the pool until the next checkout puts it back.
+HolderOwns == \A t \in Clients :
+                Holding(t) /\ loc[t] # pinned => loc[t] \in conns /\ owner[loc[t]] = t
 
 \* No lost connections: the pool knows what a thread holds, a thread that is
 \* done owns nothing, and a connection nobody uses can be checked out.
-LeaseRecorded == \A t \in Clients : Holding(t) => lease[t] = loc[t]
-NoLeak == \A t \in Threads : pc[t] = "idle" => \A c \in conns : owner[c] # t
+LeaseRecorded == \A t \in Clients : Holding(t) => lease[t] = loc[t] \/ loc[t] = pinned
+NoLeak == \A t \in Threads : pc[t] = "idle" => \A c \in conns : owner[c] = t => c = pinned
 IdleIsAvailable == blocking = 0 => \A c \in conns : owner[c] = None => c \in avail
 AvailIsIdle == avail \subseteq {c \in conns : owner[c] = None}
 Capacity == Cardinality(conns) + nowConnecting <= Max
 
 \* A checkout ends: the thread gets a connection or ConnectionTimeoutError.
 \* A temporal property, checked under FairSpec.
-CheckoutEnds == \A t \in Clients : pc[t] = "poll1" ~> pc[t] \in {"holding", "idle"}
+CheckoutEnds == \A t \in Clients : pc[t] \in {"poll1", "pin_co"} ~> pc[t] \in {"holding", "idle"}
 
 \* A thread never waits for its timeout while the pool could serve it: once
 \* every other thread is at rest, nothing is available and the pool is full.
@@ -481,4 +702,18 @@ NoStrandedWaiter ==
                  /\ IsGroup(t) \/ blocking > 0 \/ Cardinality(conns) = Max
 
 NoPoolError == err = ""
+
+\* @maintaining counts the connections that are under maintenance.
+MaintainingCounts == maintaining = Cardinality({m \in Threads : pc[m] = "m_work"})
+
+\* The pinned connection is in use and never in the queue, and a group
+\* operation's loop ends.
+PinnedHeld == pinned # None => owner[pinned] # None /\ pinned \notin avail
+\* A group operation that does not force its way has every connection when it
+\* goes on, and its loop ends: it never counts more connections than the pool
+\* can have.
+GroupWaits == \A t \in Clients :
+                IsGroup(t) /\ pc[t] = "g_work" /\ ~ForcedOp
+                  => \A c \in conns : owner[c] = t \/ c = pinned
+GroupLoopEnds == collected <= Max
 =============================================================================
